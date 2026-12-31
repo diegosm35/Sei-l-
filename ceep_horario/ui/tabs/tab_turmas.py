@@ -1,0 +1,956 @@
+"""Aba 3: Turmas, Disciplinas BNCC, Horários Obrigatórios, Alocação Livre e Controle de Aula Extra."""
+
+from __future__ import annotations
+
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QColor
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QCompleter,
+    QDialog,
+    QDialogButtonBox,
+    QFormLayout,
+    QFrame,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMessageBox,
+    QPushButton,
+    QSpinBox,
+    QSplitter,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ceep_horario.constants import DIA_CURTO, bncc_por_nivel
+from ceep_horario.database import Database
+from ceep_horario.models import Professor, Turma, TurmaDisciplina, Turno
+from ceep_horario.ui.dialogs.horarios_especificos_dialog import HorariosEspecificosDialog
+
+
+def _resumo_horarios_especificos(horarios: dict[int, list[int]]) -> str:
+    partes = []
+    for dia in sorted(horarios.keys()):
+        aulas = sorted(horarios[dia])
+        if aulas:
+            a_txt = ",".join(f"{a}ª" for a in aulas)
+            partes.append(f"{DIA_CURTO.get(dia, str(dia))} {a_txt}")
+    return "; ".join(partes) if partes else "Nenhum selecionado"
+
+
+class TurmaDialog(QDialog):
+    """Diálogo para criar ou editar uma Turma vinculada a um Turno, com opção de pré-preencher a BNCC."""
+
+    def __init__(
+        self,
+        turnos: list[Turno],
+        nivel_escola: str,
+        turma: Turma | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Editar Turma" if turma else "Nova Turma")
+        self.setMinimumWidth(430)
+
+        lay = QVBoxLayout(self)
+        form = QFormLayout()
+
+        self.ed_nome = QLineEdit(turma.nome if turma else "")
+        self.ed_nome.setPlaceholderText("Ex.: 1º Ano A — Informática")
+        form.addRow("Nome da Turma:", self.ed_nome)
+
+        self.cmb_turno = QComboBox()
+        for t in turnos:
+            if t.id is not None:
+                self.cmb_turno.addItem(f"{t.nome} ({t.total_aulas_semana()} aulas/sem)", t.id)
+        if turma:
+            idx = self.cmb_turno.findData(turma.turno_id)
+            if idx >= 0:
+                self.cmb_turno.setCurrentIndex(idx)
+        form.addRow("Turno da Turma:", self.cmb_turno)
+        lay.addLayout(form)
+
+        self.chk_bncc = QCheckBox(f"Pré-preencher disciplinas oficiais da BNCC ({nivel_escola})")
+        self.chk_bncc.setChecked(turma is None)
+        self.chk_bncc.setVisible(turma is None)
+        lay.addWidget(self.chk_bncc)
+
+        btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        btns.accepted.connect(self._validate_accept)
+        btns.rejected.connect(self.reject)
+        lay.addWidget(btns)
+
+    def _validate_accept(self) -> None:
+        if not self.ed_nome.text().strip():
+            QMessageBox.warning(self, "CEEP Horário", "Informe o nome da turma.")
+            return
+        if self.cmb_turno.currentData() is None:
+            QMessageBox.warning(self, "CEEP Horário", "Selecione um turno ativo.")
+            return
+        self.accept()
+
+    def values(self) -> tuple[str, int, bool]:
+        return self.ed_nome.text().strip(), int(self.cmb_turno.currentData()), self.chk_bncc.isChecked()
+
+
+class TabTurmas(QWidget):
+    """Aba 3: Turmas, BNCC, Horários Específicos Obrigatórios, Alocação Livre e Confirmação de Aula Extra."""
+
+    data_changed = Signal()
+    import_ai_requested = Signal()
+    report_carga_requested = Signal()
+
+    def __init__(self, db: Database, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.db = db
+        self._current_turma_id: int | None = None
+        self._editing_disc_id: int | None = None
+        self._editing_horarios_especificos: dict[int, list[int]] = {}
+        self._loading = False
+        self._turnos_map: dict[int, Turno] = {}
+        self._profs_map: dict[int, Professor] = {}
+
+        self._build_ui()
+        self.refresh()
+
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(14, 14, 14, 14)
+        root.setSpacing(10)
+
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.setHandleWidth(10)
+
+        # --------------------------------------------------------------
+        # ESQUERDA: LISTA DE TURMAS + BNCC + IA + RELATÓRIO
+        # --------------------------------------------------------------
+        left_card = QFrame()
+        left_card.setObjectName("Card")
+        llay = QVBoxLayout(left_card)
+        llay.setContentsMargins(14, 14, 14, 14)
+        llay.setSpacing(8)
+
+        lbl_t = QLabel("Turmas da Escola")
+        lbl_t.setObjectName("SectionTitle")
+        llay.addWidget(lbl_t)
+
+        f_row = QHBoxLayout()
+        f_row.addWidget(QLabel("Filtrar turno:"))
+        self.cmb_filtro_turno = QComboBox()
+        self.cmb_filtro_turno.currentIndexChanged.connect(self._reload_turmas_list)
+        f_row.addWidget(self.cmb_filtro_turno, 1)
+        llay.addLayout(f_row)
+
+        self.list_turmas = QListWidget()
+        self.list_turmas.currentItemChanged.connect(self._on_turma_selected)
+        llay.addWidget(self.list_turmas, 1)
+
+        row_b1 = QHBoxLayout()
+        self.btn_add_turma = QPushButton("+ Nova Turma")
+        self.btn_add_turma.setObjectName("PrimaryBtn")
+        self.btn_add_turma.clicked.connect(self._add_turma)
+        self.btn_edit_turma = QPushButton("Editar")
+        self.btn_edit_turma.clicked.connect(self._edit_turma)
+        self.btn_del_turma = QPushButton("Excluir")
+        self.btn_del_turma.setObjectName("DangerBtn")
+        self.btn_del_turma.clicked.connect(self._delete_turma)
+        row_b1.addWidget(self.btn_add_turma)
+        row_b1.addWidget(self.btn_edit_turma)
+        row_b1.addWidget(self.btn_del_turma)
+        llay.addLayout(row_b1)
+
+        self.btn_bncc = QPushButton("+ Carregar BNCC na Turma")
+        self.btn_bncc.clicked.connect(self._carregar_bncc_na_turma)
+        llay.addWidget(self.btn_bncc)
+
+        self.btn_duplicar = QPushButton("Duplicar Matriz desta Turma...")
+        self.btn_duplicar.clicked.connect(self._duplicar_turma)
+        llay.addWidget(self.btn_duplicar)
+
+        self.btn_import_ia = QPushButton("Importar Excel / PDF com IA")
+        self.btn_import_ia.setObjectName("SuccessBtn")
+        self.btn_import_ia.clicked.connect(self.import_ai_requested.emit)
+        llay.addWidget(self.btn_import_ia)
+
+        self.btn_rel_carga = QPushButton("Relatório de Aulas / Extras")
+        self.btn_rel_carga.clicked.connect(self.report_carga_requested.emit)
+        llay.addWidget(self.btn_rel_carga)
+
+        splitter.addWidget(left_card)
+
+        # --------------------------------------------------------------
+        # DIREITA: DISCIPLINAS + HORÁRIOS ESPECÍFICOS + AULA EXTRA
+        # --------------------------------------------------------------
+        right_card = QFrame()
+        right_card.setObjectName("Card")
+        rlay = QVBoxLayout(right_card)
+        rlay.setContentsMargins(16, 14, 16, 14)
+        rlay.setSpacing(10)
+
+        head_r = QHBoxLayout()
+        v_head = QVBoxLayout()
+        self.lbl_turma_titulo = QLabel("Selecione ou cadastre uma turma")
+        self.lbl_turma_titulo.setObjectName("SectionTitle")
+        self.lbl_turma_sub = QLabel(
+            "Escolha livremente o professor de cada disciplina. Ao ultrapassar o limite cadastrado, "
+            "o sistema solicita confirmação de Aula Extra."
+        )
+        self.lbl_turma_sub.setObjectName("SubTitle")
+        self.lbl_turma_sub.setWordWrap(True)
+        v_head.addWidget(self.lbl_turma_titulo)
+        v_head.addWidget(self.lbl_turma_sub)
+        head_r.addLayout(v_head, 1)
+
+        self.lbl_cap_badge = QLabel("0 / 0 aulas")
+        self.lbl_cap_badge.setObjectName("BadgeInfo")
+        head_r.addWidget(self.lbl_cap_badge)
+        rlay.addLayout(head_r)
+
+        # Formulário de inclusão/edição de disciplina
+        box_form = QFrame()
+        box_form.setObjectName("SubCard")
+        bf_lay = QVBoxLayout(box_form)
+        bf_lay.setContentsMargins(12, 10, 12, 10)
+        bf_lay.setSpacing(8)
+
+        row1 = QHBoxLayout()
+        row1.setSpacing(10)
+
+        v_d = QVBoxLayout()
+        v_d.addWidget(QLabel("Disciplina (BNCC ou Técnica):"))
+        self.ed_disc_nome = QLineEdit()
+        self.ed_disc_nome.setPlaceholderText("Ex.: Língua Portuguesa, Matemática, Lógica de Programação...")
+        v_d.addWidget(self.ed_disc_nome)
+        row1.addLayout(v_d, 3)
+
+        v_a = QVBoxLayout()
+        v_a.addWidget(QLabel("Aulas/sem:"))
+        self.sp_disc_aulas = QSpinBox()
+        self.sp_disc_aulas.setRange(1, 20)
+        self.sp_disc_aulas.setValue(2)
+        self.sp_disc_aulas.valueChanged.connect(self._update_prof_limit_hint)
+        v_a.addWidget(self.sp_disc_aulas)
+        row1.addLayout(v_a, 1)
+
+        v_p = QVBoxLayout()
+        v_p.addWidget(QLabel("Professor (escolha livre do gestor):"))
+        self.cmb_disc_prof = QComboBox()
+        self.cmb_disc_prof.currentIndexChanged.connect(self._update_prof_limit_hint)
+        v_p.addWidget(self.cmb_disc_prof)
+        row1.addLayout(v_p, 4)
+
+        bf_lay.addLayout(row1)
+
+        # Linha 2: Geminação + Especificidade de Horário Obrigatório (v3.0)
+        row2 = QHBoxLayout()
+        row2.setSpacing(10)
+        self.chk_geminada = QCheckBox("Priorizar geminadas")
+        self.chk_geminada.setChecked(True)
+        row2.addWidget(self.chk_geminada)
+
+        row2.addWidget(QLabel("Máx./dia:"))
+        self.sp_max_dia = QSpinBox()
+        self.sp_max_dia.setRange(1, 6)
+        self.sp_max_dia.setValue(2)
+        self.sp_max_dia.setMaximumWidth(56)
+        row2.addWidget(self.sp_max_dia)
+
+        self.chk_horario_espec = QCheckBox("Disciplina com horário específico obrigatório")
+        self.chk_horario_espec.setStyleSheet("font-weight: 700; color: #1E40AF;")
+        self.chk_horario_espec.clicked.connect(self._on_horario_espec_clicked)
+        row2.addWidget(self.chk_horario_espec)
+
+        self.btn_escolher_hor = QPushButton("Marcar Horários...")
+        self.btn_escolher_hor.setVisible(False)
+        self.btn_escolher_hor.clicked.connect(self._open_horarios_especificos_dialog)
+        row2.addWidget(self.btn_escolher_hor)
+
+        row2.addStretch()
+
+        self.btn_cancelar_ed = QPushButton("Cancelar Edição")
+        self.btn_cancelar_ed.setVisible(False)
+        self.btn_cancelar_ed.clicked.connect(self._reset_disc_form)
+        row2.addWidget(self.btn_cancelar_ed)
+
+        self.btn_add_disc = QPushButton("+ Adicionar Disciplina")
+        self.btn_add_disc.setObjectName("SuccessBtn")
+        self.btn_add_disc.clicked.connect(self._save_disciplina)
+        row2.addWidget(self.btn_add_disc)
+        bf_lay.addLayout(row2)
+
+        # Linha 3: Feedback ao vivo de limite de aulas do professor e horários obrigatórios marcados
+        row3 = QHBoxLayout()
+        self.lbl_prof_limit_hint = QLabel("")
+        self.lbl_prof_limit_hint.setObjectName("SubTitle")
+        row3.addWidget(self.lbl_prof_limit_hint, 1)
+
+        self.lbl_hor_espec_resumo = QLabel("")
+        self.lbl_hor_espec_resumo.setStyleSheet("color: #1D4ED8; font-weight: 600; font-size: 8.8pt;")
+        row3.addWidget(self.lbl_hor_espec_resumo)
+        bf_lay.addLayout(row3)
+
+        rlay.addWidget(box_form)
+
+        # Tabela de Disciplinas da Turma
+        self.tbl_discs = QTableWidget(0, 7)
+        self.tbl_discs.setHorizontalHeaderLabels(
+            ["Disciplina", "Aulas", "Professor Atribuído (troca rápida)", "Gem.", "Horário Obrig.", "Diagnóstico", "Ações"]
+        )
+        self.tbl_discs.verticalHeader().setVisible(False)
+        self.tbl_discs.setAlternatingRowColors(True)
+        self.tbl_discs.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.tbl_discs.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.tbl_discs.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        self.tbl_discs.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        self.tbl_discs.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        self.tbl_discs.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        self.tbl_discs.horizontalHeader().setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
+        self.tbl_discs.horizontalHeader().setSectionResizeMode(6, QHeaderView.ResizeMode.ResizeToContents)
+        rlay.addWidget(self.tbl_discs, 1)
+
+        splitter.addWidget(right_card)
+        splitter.setSizes([310, 780])
+
+        root.addWidget(splitter, 1)
+
+    # ------------------------------------------------------------------
+    # REFRESH
+    # ------------------------------------------------------------------
+    def refresh(self) -> None:
+        self._loading = True
+        escola = self.db.get_escola()
+        self.btn_bncc.setText(f"+ Carregar BNCC ({escola.nivel_ensino})")
+
+        turnos = self.db.list_turnos(only_active=True)
+        self._turnos_map = {t.id: t for t in turnos if t.id is not None}
+        profs = self.db.list_professores(order_by="ranking")
+        self._profs_map = {p.id: p for p in profs if p.id is not None}
+
+        prev_filter = self.cmb_filtro_turno.currentData()
+        self.cmb_filtro_turno.clear()
+        self.cmb_filtro_turno.addItem("Todos os Turnos Ativos", None)
+        for t in turnos:
+            self.cmb_filtro_turno.addItem(t.nome, t.id)
+        if prev_filter is not None:
+            idx = self.cmb_filtro_turno.findData(prev_filter)
+            if idx >= 0:
+                self.cmb_filtro_turno.setCurrentIndex(idx)
+
+        # Autocomplete com BNCC do nível da escola + disciplinas já cadastradas
+        bncc_nomes = [nome for nome, _ in bncc_por_nivel(escola.nivel_ensino)]
+        existentes = [d.nome for d in self.db.list_disciplinas()]
+        nomes_unicos = sorted(set(bncc_nomes + existentes))
+        completer = QCompleter(nomes_unicos, self)
+        completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        self.ed_disc_nome.setCompleter(completer)
+
+        self._loading = False
+        self._reload_turmas_list()
+
+    def _reload_turmas_list(self) -> None:
+        if self._loading:
+            return
+        self._loading = True
+        filtro_tid = self.cmb_filtro_turno.currentData()
+        turmas = self.db.list_turmas(turno_id=filtro_tid)
+        turmas = [tm for tm in turmas if tm.turno_id in self._turnos_map]
+        todas_discs = self.db.list_disciplinas()
+        soma_turma: dict[int, int] = {}
+        sem_prof_turma: dict[int, int] = {}
+        for d in todas_discs:
+            soma_turma[d.turma_id] = soma_turma.get(d.turma_id, 0) + d.aulas_semanais
+            if d.professor_id is None:
+                sem_prof_turma[d.turma_id] = sem_prof_turma.get(d.turma_id, 0) + 1
+
+        prev_id = self._current_turma_id
+        self.list_turmas.clear()
+        sel_row = 0
+        for idx, tm in enumerate(turmas):
+            assert tm.id is not None
+            turno = self._turnos_map[tm.turno_id]
+            usadas = soma_turma.get(tm.id, 0)
+            cap = turno.total_aulas_semana()
+            alerta = " [!]" if (usadas > cap or sem_prof_turma.get(tm.id, 0) > 0) else ""
+            item = QListWidgetItem(f"{tm.nome}{alerta}\n   {turno.nome} · {usadas}/{cap} aulas")
+            item.setData(Qt.ItemDataRole.UserRole, tm.id)
+            self.list_turmas.addItem(item)
+            if tm.id == prev_id:
+                sel_row = idx
+
+        self._loading = False
+        if turmas:
+            self.list_turmas.setCurrentRow(sel_row)
+            self._current_turma_id = turmas[sel_row].id
+            self._load_turma_details()
+        else:
+            self._current_turma_id = None
+            self._clear_turma_details()
+
+    def _on_turma_selected(self, current: QListWidgetItem | None, _previous: QListWidgetItem | None) -> None:
+        if self._loading or current is None:
+            return
+        tid = current.data(Qt.ItemDataRole.UserRole)
+        if tid is not None:
+            self._current_turma_id = int(tid)
+            self._reset_disc_form()
+            self._load_turma_details()
+
+    def _clear_turma_details(self) -> None:
+        self.lbl_turma_titulo.setText("Nenhuma turma selecionada")
+        self.lbl_cap_badge.setText("0 / 0 aulas")
+        self.tbl_discs.setRowCount(0)
+        self._populate_prof_combo(self.cmb_disc_prof, None, None)
+
+    def _get_current_turno(self) -> Turno | None:
+        if self._current_turma_id is None:
+            return None
+        turma = next((t for t in self.db.list_turmas() if t.id == self._current_turma_id), None)
+        if not turma:
+            return None
+        return self._turnos_map.get(turma.turno_id)
+
+    def _populate_prof_combo(self, combo: QComboBox, turno_id: int | None, selected_prof_id: int | None) -> None:
+        aloc_map = self.db.aulas_atribuidas_por_professor()
+        combo.blockSignals(True)
+        combo.clear()
+        combo.addItem("— Selecionar Professor —", None)
+
+        profs_ordenados = sorted(
+            self._profs_map.values(),
+            key=lambda p: (0 if (turno_id in p.turnos_efetivos()) else 1, p.ranking, p.nome.lower()),
+        )
+        for p in profs_ordenados:
+            assert p.id is not None
+            atrib = aloc_map.get(p.id, 0)
+            lim_tag = " [EXTRA]" if atrib > p.carga_horaria else (" [LIMITE]" if atrib == p.carga_horaria else "")
+            turno_tag = "" if (turno_id in p.turnos_efetivos()) else " [outro turno]"
+            label = f"#{p.ranking} {p.nome} ({atrib}/{p.carga_horaria}){lim_tag}{turno_tag}"
+            combo.addItem(label, p.id)
+
+        if selected_prof_id is not None:
+            idx = combo.findData(selected_prof_id)
+            if idx >= 0:
+                combo.setCurrentIndex(idx)
+        combo.blockSignals(False)
+
+    def _update_prof_limit_hint(self) -> None:
+        prof_id = self.cmb_disc_prof.currentData()
+        if prof_id is None or int(prof_id) not in self._profs_map:
+            self.lbl_prof_limit_hint.setText("")
+            return
+        prof = self._profs_map[int(prof_id)]
+        aloc_sem_atual = self.db.aulas_atribuidas_por_professor(excluir_disc_id=self._editing_disc_id).get(prof.id, 0)  # type: ignore[arg-type]
+        aulas_novas = self.sp_disc_aulas.value()
+        total_apos = aloc_sem_atual + aulas_novas
+
+        if total_apos > prof.carga_horaria:
+            exc = total_apos - prof.carga_horaria
+            self.lbl_prof_limit_hint.setText(
+                f"ATENÇÃO: Prof. {prof.nome} atingirá {total_apos}/{prof.carga_horaria} aulas "
+                f"(+{exc} AULA EXTRA — será solicitada confirmação ao salvar)."
+            )
+            self.lbl_prof_limit_hint.setStyleSheet("color: #B91C1C; font-weight: 700; font-size: 8.8pt;")
+        elif total_apos == prof.carga_horaria:
+            self.lbl_prof_limit_hint.setText(
+                f"● Prof. {prof.nome} atingirá exatamente o limite cadastrado ({total_apos}/{prof.carga_horaria} aulas)."
+            )
+            self.lbl_prof_limit_hint.setStyleSheet("color: #1D4ED8; font-weight: 700; font-size: 8.8pt;")
+        else:
+            self.lbl_prof_limit_hint.setText(
+                f"Prof. {prof.nome}: ficará com {total_apos}/{prof.carga_horaria} aulas "
+                f"(saldo restante: {prof.carga_horaria - total_apos})."
+            )
+            self.lbl_prof_limit_hint.setStyleSheet("color: #059669; font-weight: 600; font-size: 8.8pt;")
+
+    def _load_turma_details(self) -> None:
+        if self._current_turma_id is None:
+            self._clear_turma_details()
+            return
+        turmas = [t for t in self.db.list_turmas() if t.id == self._current_turma_id]
+        if not turmas:
+            self._clear_turma_details()
+            return
+        turma = turmas[0]
+        turno = self._turnos_map.get(turma.turno_id)
+        if not turno:
+            self._clear_turma_details()
+            return
+
+        discs = self.db.list_disciplinas(turma_id=turma.id)
+        total_aulas = sum(d.aulas_semanais for d in discs)
+        cap = turno.total_aulas_semana()
+
+        self.lbl_turma_titulo.setText(f"{turma.nome} — Turno {turno.nome}")
+        self.lbl_cap_badge.setText(f"{total_aulas} / {cap} aulas semanais")
+        if total_aulas > cap:
+            self.lbl_cap_badge.setObjectName("BadgeError")
+        elif total_aulas == cap:
+            self.lbl_cap_badge.setObjectName("BadgeOk")
+        else:
+            self.lbl_cap_badge.setObjectName("BadgeInfo")
+        self.lbl_cap_badge.style().unpolish(self.lbl_cap_badge)
+        self.lbl_cap_badge.style().polish(self.lbl_cap_badge)
+
+        self._populate_prof_combo(self.cmb_disc_prof, turno.id, self.cmb_disc_prof.currentData())
+        self._update_prof_limit_hint()
+
+        aloc_map = self.db.aulas_atribuidas_por_professor()
+        self.tbl_discs.clearContents()
+        self.tbl_discs.setRowCount(0)
+        self.tbl_discs.setRowCount(len(discs))
+
+        for row, d in enumerate(discs):
+            assert d.id is not None
+            it_nome = QTableWidgetItem(d.nome)
+            it_nome.setFlags(it_nome.flags() & ~Qt.ItemFlag.ItemIsEditable)
+            f = it_nome.font()
+            f.setBold(True)
+            it_nome.setFont(f)
+            self.tbl_discs.setItem(row, 0, it_nome)
+
+            it_a = QTableWidgetItem(f"{d.aulas_semanais}")
+            it_a.setFlags(it_a.flags() & ~Qt.ItemFlag.ItemIsEditable)
+            it_a.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.tbl_discs.setItem(row, 1, it_a)
+
+            cmb_inline = QComboBox()
+            self._populate_prof_combo(cmb_inline, turno.id, d.professor_id)
+            cmb_inline.currentIndexChanged.connect(
+                lambda _i, disc_obj=d, cb=cmb_inline: self._on_inline_prof_changed(disc_obj, cb)
+            )
+            self.tbl_discs.setCellWidget(row, 2, cmb_inline)
+
+            it_gem = QTableWidgetItem("Sim" if d.priorizar_geminacao else "Não")
+            it_gem.setFlags(it_gem.flags() & ~Qt.ItemFlag.ItemIsEditable)
+            it_gem.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.tbl_discs.setItem(row, 3, it_gem)
+
+            # Coluna 4: Horário Específico Obrigatório
+            if d.tem_horarios_especificos and d.horarios_especificos:
+                qtd_h = sum(len(v) for v in d.horarios_especificos.values())
+                btn_h = QPushButton(f"Fixo ({qtd_h})")
+                btn_h.setToolTip(_resumo_horarios_especificos(d.horarios_especificos))
+                btn_h.setStyleSheet(
+                    "QPushButton { background: #DBEAFE; color: #1E40AF; border: 1px solid #93C5FD; "
+                    "padding: 3px 7px; font-size: 8.3pt; font-weight: 700; }"
+                )
+            else:
+                btn_h = QPushButton("Livre")
+                btn_h.setToolTip("Clique para definir horários obrigatórios para esta disciplina")
+                btn_h.setStyleSheet("padding: 3px 7px; font-size: 8.3pt; color: #64748B;")
+            btn_h.clicked.connect(lambda _=False, disc_obj=d: self._edit_horarios_especificos_da_linha(disc_obj))
+            self.tbl_discs.setCellWidget(row, 4, btn_h)
+
+            # Coluna 5: Diagnóstico assistivo (incluindo Limite Atingido e AULA EXTRA!)
+            diag_txt, diag_color = self._diagnostico_disciplina(d, turno, aloc_map)
+            it_diag = QTableWidgetItem(diag_txt)
+            it_diag.setFlags(it_diag.flags() & ~Qt.ItemFlag.ItemIsEditable)
+            it_diag.setForeground(QColor(diag_color))
+            self.tbl_discs.setItem(row, 5, it_diag)
+
+            # Coluna 6: Ações
+            act_w = QWidget()
+            act_w.setObjectName("ActCell")
+            act_w.setStyleSheet("QWidget#ActCell { background: transparent; }")
+            act_lay = QHBoxLayout(act_w)
+            act_lay.setContentsMargins(4, 2, 4, 2)
+            act_lay.setSpacing(4)
+            btn_ed = QPushButton("Editar")
+            btn_ed.setStyleSheet("padding: 3px 8px; font-size: 8.5pt;")
+            btn_ed.clicked.connect(lambda _=False, disc_obj=d: self._start_edit_disc(disc_obj))
+            btn_rm = QPushButton("Excluir")
+            btn_rm.setObjectName("DangerBtn")
+            btn_rm.setStyleSheet("padding: 3px 8px; font-size: 8.5pt;")
+            btn_rm.clicked.connect(lambda _=False, disc_id=d.id: self._delete_disciplina(disc_id))
+            act_lay.addWidget(btn_ed)
+            act_lay.addWidget(btn_rm)
+            self.tbl_discs.setCellWidget(row, 6, act_w)
+            self.tbl_discs.setRowHeight(row, 42)
+
+    def _diagnostico_disciplina(
+        self,
+        disc: TurmaDisciplina,
+        turno: Turno,
+        aloc_map: dict[int, int],
+    ) -> tuple[str, str]:
+        if disc.professor_id is None or disc.professor_id not in self._profs_map:
+            return "Sem professor", "#DC2626"
+        prof = self._profs_map[disc.professor_id]
+        if turno.id not in prof.turnos_efetivos() or len(prof.slots_disponiveis_no_turno(turno)) == 0:
+            return f"Fora do turno {turno.nome}", "#DC2626"
+        if disc.tem_horarios_especificos:
+            intersec = disc.slots_especificos_validos(turno) & prof.slots_disponiveis_no_turno(turno)
+            if len(intersec) < disc.aulas_semanais:
+                return "Prof. indisp. no hor. obrigatório", "#DC2626"
+        atrib = aloc_map.get(prof.id, 0) if prof.id is not None else 0
+        if atrib > prof.carga_horaria:
+            return f"AULA EXTRA (+{atrib - prof.carga_horaria} a.)", "#D97706"
+        if atrib == prof.carga_horaria:
+            return f"● Limite atingido ({atrib}/{prof.carga_horaria})", "#1D4ED8"
+        return "● OK", "#059669"
+
+    # ------------------------------------------------------------------
+    # HORÁRIOS ESPECÍFICOS OBRIGATÓRIOS
+    # ------------------------------------------------------------------
+    def _on_horario_espec_clicked(self, checked: bool) -> None:
+        self.btn_escolher_hor.setVisible(checked)
+        if checked:
+            self._open_horarios_especificos_dialog()
+            # Se o gestor cancelou sem marcar horários suficientes, desmarca a caixinha
+            qtd = sum(len(v) for v in self._editing_horarios_especificos.values())
+            if qtd < self.sp_disc_aulas.value():
+                self.chk_horario_espec.setChecked(False)
+                self.btn_escolher_hor.setVisible(False)
+                self._editing_horarios_especificos = {}
+        else:
+            self._editing_horarios_especificos = {}
+        self._update_hor_espec_resumo()
+
+    def _open_horarios_especificos_dialog(self) -> None:
+        turno = self._get_current_turno()
+        if not turno:
+            QMessageBox.warning(self, "CEEP Horário", "Selecione uma turma primeiro.")
+            return
+        dlg = HorariosEspecificosDialog(
+            turno=turno,
+            disciplina_nome=self.ed_disc_nome.text().strip() or "Nova Disciplina",
+            aulas_semanais=self.sp_disc_aulas.value(),
+            horarios_atuais=self._editing_horarios_especificos,
+            parent=self,
+        )
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self._editing_horarios_especificos = dlg.horarios_selecionados()
+            self._update_hor_espec_resumo()
+
+    def _edit_horarios_especificos_da_linha(self, disc: TurmaDisciplina) -> None:
+        turno = self._get_current_turno()
+        if not turno:
+            return
+        dlg = HorariosEspecificosDialog(
+            turno=turno,
+            disciplina_nome=disc.nome,
+            aulas_semanais=disc.aulas_semanais,
+            horarios_atuais=disc.horarios_especificos if disc.tem_horarios_especificos else {},
+            parent=self,
+        )
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            sel = dlg.horarios_selecionados()
+            disc.tem_horarios_especificos = bool(sel)
+            disc.horarios_especificos = sel
+            self.db.save_disciplina(disc)
+            self._load_turma_details()
+            self.data_changed.emit()
+
+    def _update_hor_espec_resumo(self) -> None:
+        if self.chk_horario_espec.isChecked() and self._editing_horarios_especificos:
+            self.lbl_hor_espec_resumo.setText(
+                f"Horário obrigatório: {_resumo_horarios_especificos(self._editing_horarios_especificos)}"
+            )
+        else:
+            self.lbl_hor_espec_resumo.setText("")
+
+    # ------------------------------------------------------------------
+    # CONFIRMAÇÃO DE AULA EXTRA
+    # ------------------------------------------------------------------
+    def _confirmar_aula_extra_se_necessario(
+        self,
+        prof_id: int | None,
+        aulas_novas: int,
+        disc_nome: str,
+        excluir_disc_id: int | None = None,
+    ) -> tuple[bool, bool]:
+        """Retorna (autorizado, eh_aula_extra)."""
+        if prof_id is None or prof_id not in self._profs_map:
+            return True, False
+        prof = self._profs_map[prof_id]
+        aloc_atual = self.db.aulas_atribuidas_por_professor(excluir_disc_id=excluir_disc_id).get(prof_id, 0)
+        total_apos = aloc_atual + aulas_novas
+
+        if total_apos <= prof.carga_horaria:
+            return True, False
+
+        excesso = total_apos - prof.carga_horaria
+        turma_obj = next((t for t in self.db.list_turmas() if t.id == self._current_turma_id), None)
+        turma_txt = turma_obj.nome if turma_obj else "Turma atual"
+
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle("Limite de Aulas Atingido — Confirmação de Aula Extra")
+        box.setText(
+            f"O(a) Prof. {prof.nome} atingiu o limite programado de {prof.carga_horaria} aula(s) no cadastro!"
+        )
+        box.setInformativeText(
+            f"• Aulas já programadas: {aloc_atual}\n"
+            f"• Disciplina a incluir: {disc_nome} ({aulas_novas} aulas) na turma {turma_txt}\n"
+            f"• Total resultante: {total_apos} aulas ({excesso} aula(s) além do limite cadastrado)\n\n"
+            "Todas as aulas além do limite cadastrado serão acusadas como AULAS EXTRAS no relatório da escola.\n"
+            "Deseja confirmar a inclusão como Aula Extra?"
+        )
+        btn_conf = box.addButton("Confirmar Aula Extra", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("Cancelar", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        if box.clickedButton() == btn_conf:
+            return True, True
+        return False, False
+
+    # ------------------------------------------------------------------
+    # AÇÕES TURMAS + PRÉ-PREENCHIMENTO BNCC
+    # ------------------------------------------------------------------
+    def _inserir_bncc_na_turma(self, turma_id: int) -> int:
+        escola = self.db.get_escola()
+        existentes = {d.nome.strip().lower() for d in self.db.list_disciplinas(turma_id=turma_id)}
+        adicionadas = 0
+        for nome_disc, aulas in bncc_por_nivel(escola.nivel_ensino):
+            if nome_disc.strip().lower() in existentes:
+                continue
+            self.db.save_disciplina(
+                TurmaDisciplina(
+                    id=None,
+                    turma_id=turma_id,
+                    nome=nome_disc,
+                    aulas_semanais=aulas,
+                    professor_id=None,
+                    priorizar_geminacao=(aulas >= 2),
+                    max_aulas_dia=2,
+                )
+            )
+            adicionadas += 1
+        return adicionadas
+
+    def _add_turma(self) -> None:
+        turnos = list(self._turnos_map.values())
+        if not turnos:
+            QMessageBox.warning(self, "CEEP Horário", "Cadastre e ative pelo menos um turno na Aba 1 primeiro.")
+            return
+        escola = self.db.get_escola()
+        dlg = TurmaDialog(turnos, nivel_escola=escola.nivel_ensino, parent=self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            nome, turno_id, preencher_bncc = dlg.values()
+            nova_id = self.db.save_turma(Turma(id=None, nome=nome, turno_id=turno_id))
+            if preencher_bncc:
+                self._inserir_bncc_na_turma(nova_id)
+            self._current_turma_id = nova_id
+            self.refresh()
+            self.data_changed.emit()
+
+    def _carregar_bncc_na_turma(self) -> None:
+        if self._current_turma_id is None:
+            QMessageBox.warning(self, "CEEP Horário", "Selecione ou cadastre uma turma primeiro.")
+            return
+        escola = self.db.get_escola()
+        qtd = self._inserir_bncc_na_turma(self._current_turma_id)
+        self.refresh()
+        self.data_changed.emit()
+        if qtd > 0:
+            QMessageBox.information(
+                self,
+                "BNCC Carregada",
+                f"Foram adicionadas {qtd} disciplina(s) da BNCC ({escola.nivel_ensino}) na turma selecionada!",
+            )
+        else:
+            QMessageBox.information(
+                self,
+                "BNCC",
+                f"Todas as disciplinas da BNCC ({escola.nivel_ensino}) já estão cadastradas nesta turma.",
+            )
+
+    def _edit_turma(self) -> None:
+        if self._current_turma_id is None:
+            return
+        turmas = [t for t in self.db.list_turmas() if t.id == self._current_turma_id]
+        if not turmas:
+            return
+        escola = self.db.get_escola()
+        dlg = TurmaDialog(list(self._turnos_map.values()), nivel_escola=escola.nivel_ensino, turma=turmas[0], parent=self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            nome, turno_id, _ = dlg.values()
+            turmas[0].nome = nome
+            turmas[0].turno_id = turno_id
+            self.db.save_turma(turmas[0])
+            self.refresh()
+            self.data_changed.emit()
+
+    def _delete_turma(self) -> None:
+        if self._current_turma_id is None:
+            return
+        turmas = [t for t in self.db.list_turmas() if t.id == self._current_turma_id]
+        if not turmas:
+            return
+        resp = QMessageBox.question(
+            self,
+            "Excluir Turma",
+            f"Deseja excluir a turma '{turmas[0].nome}' e todas as suas disciplinas?",
+        )
+        if resp == QMessageBox.StandardButton.Yes:
+            self.db.delete_turma(self._current_turma_id)
+            self._current_turma_id = None
+            self.refresh()
+            self.data_changed.emit()
+
+    def _duplicar_turma(self) -> None:
+        if self._current_turma_id is None:
+            return
+        origem_list = [t for t in self.db.list_turmas() if t.id == self._current_turma_id]
+        if not origem_list:
+            return
+        origem = origem_list[0]
+        escola = self.db.get_escola()
+        dlg = TurmaDialog(list(self._turnos_map.values()), nivel_escola=escola.nivel_ensino, parent=self)
+        dlg.setWindowTitle(f"Duplicar Matriz de '{origem.nome}'")
+        dlg.ed_nome.setText(f"{origem.nome} (Cópia)")
+        dlg.chk_bncc.setChecked(False)
+        dlg.chk_bncc.setVisible(False)
+        idx = dlg.cmb_turno.findData(origem.turno_id)
+        if idx >= 0:
+            dlg.cmb_turno.setCurrentIndex(idx)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            nome, turno_id, _ = dlg.values()
+            nova_id = self.db.save_turma(Turma(id=None, nome=nome, turno_id=turno_id))
+            for d in self.db.list_disciplinas(turma_id=origem.id):
+                self.db.save_disciplina(
+                    TurmaDisciplina(
+                        id=None,
+                        turma_id=nova_id,
+                        nome=d.nome,
+                        aulas_semanais=d.aulas_semanais,
+                        professor_id=d.professor_id,
+                        priorizar_geminacao=d.priorizar_geminacao,
+                        max_aulas_dia=d.max_aulas_dia,
+                        cor=d.cor,
+                        tem_horarios_especificos=d.tem_horarios_especificos,
+                        horarios_especificos=dict(d.horarios_especificos),
+                    )
+                )
+            self._current_turma_id = nova_id
+            self.refresh()
+            self.data_changed.emit()
+
+    # ------------------------------------------------------------------
+    # AÇÕES DISCIPLINAS
+    # ------------------------------------------------------------------
+    def _start_edit_disc(self, disc: TurmaDisciplina) -> None:
+        self._editing_disc_id = disc.id
+        self.ed_disc_nome.setText(disc.nome)
+        self.sp_disc_aulas.setValue(disc.aulas_semanais)
+        self.chk_geminada.setChecked(disc.priorizar_geminacao)
+        self.sp_max_dia.setValue(disc.max_aulas_dia)
+        self.chk_horario_espec.setChecked(disc.tem_horarios_especificos)
+        self.btn_escolher_hor.setVisible(disc.tem_horarios_especificos)
+        self._editing_horarios_especificos = {k: list(v) for k, v in disc.horarios_especificos.items()}
+        self._update_hor_espec_resumo()
+        idx = self.cmb_disc_prof.findData(disc.professor_id)
+        self.cmb_disc_prof.setCurrentIndex(idx if idx >= 0 else 0)
+        self.btn_add_disc.setText("Salvar Alterações")
+        self.btn_cancelar_ed.setVisible(True)
+        self._update_prof_limit_hint()
+        self.ed_disc_nome.setFocus()
+
+    def _reset_disc_form(self) -> None:
+        self._editing_disc_id = None
+        self._editing_horarios_especificos = {}
+        self.ed_disc_nome.clear()
+        self.sp_disc_aulas.setValue(2)
+        self.chk_geminada.setChecked(True)
+        self.sp_max_dia.setValue(2)
+        self.chk_horario_espec.setChecked(False)
+        self.btn_escolher_hor.setVisible(False)
+        self.lbl_hor_espec_resumo.setText("")
+        self.cmb_disc_prof.setCurrentIndex(0)
+        self.btn_add_disc.setText("+ Adicionar Disciplina")
+        self.btn_cancelar_ed.setVisible(False)
+        self._update_prof_limit_hint()
+
+    def _save_disciplina(self) -> None:
+        self.sp_disc_aulas.interpretText()
+        self.sp_max_dia.interpretText()
+        if self._current_turma_id is None:
+            QMessageBox.warning(self, "CEEP Horário", "Cadastre ou selecione uma turma primeiro.")
+            return
+        nome = self.ed_disc_nome.text().strip()
+        if not nome:
+            QMessageBox.warning(self, "CEEP Horário", "Informe o nome da disciplina.")
+            return
+
+        aulas = self.sp_disc_aulas.value()
+        prof_raw = self.cmb_disc_prof.currentData()
+        prof_id = int(prof_raw) if prof_raw is not None else None
+
+        # Valida horários específicos se marcado
+        tem_espec = self.chk_horario_espec.isChecked()
+        if tem_espec:
+            qtd_slots = sum(len(v) for v in self._editing_horarios_especificos.values())
+            if qtd_slots < aulas:
+                QMessageBox.warning(
+                    self,
+                    "Horários Obrigatórios Insuficientes",
+                    f"Marque pelo menos {aulas} horário(s) específicos para '{nome}' antes de salvar.",
+                )
+                self._open_horarios_especificos_dialog()
+                return
+
+        # Confirmação obrigatória de Aula Extra se ultrapassar o limite do professor!
+        ok_extra, eh_extra = self._confirmar_aula_extra_se_necessario(
+            prof_id=prof_id,
+            aulas_novas=aulas,
+            disc_nome=nome,
+            excluir_disc_id=self._editing_disc_id,
+        )
+        if not ok_extra:
+            return
+
+        self.db.save_disciplina(
+            TurmaDisciplina(
+                id=self._editing_disc_id,
+                turma_id=self._current_turma_id,
+                nome=nome,
+                aulas_semanais=aulas,
+                professor_id=prof_id,
+                priorizar_geminacao=self.chk_geminada.isChecked(),
+                max_aulas_dia=self.sp_max_dia.value(),
+                tem_horarios_especificos=tem_espec,
+                horarios_especificos=dict(self._editing_horarios_especificos) if tem_espec else {},
+                eh_aula_extra=eh_extra,
+            )
+        )
+        self._reset_disc_form()
+        self.refresh()
+        self.data_changed.emit()
+
+    def _on_inline_prof_changed(self, disc: TurmaDisciplina, combo: QComboBox) -> None:
+        novo_raw = combo.currentData()
+        novo_prof = int(novo_raw) if novo_raw is not None else None
+        if novo_prof == disc.professor_id:
+            return
+
+        ok_extra, eh_extra = self._confirmar_aula_extra_se_necessario(
+            prof_id=novo_prof,
+            aulas_novas=disc.aulas_semanais,
+            disc_nome=disc.nome,
+            excluir_disc_id=disc.id,
+        )
+        if not ok_extra:
+            # Reverte seleção no ComboBox se o gestor cancelou a Aula Extra
+            combo.blockSignals(True)
+            idx_ant = combo.findData(disc.professor_id)
+            combo.setCurrentIndex(idx_ant if idx_ant >= 0 else 0)
+            combo.blockSignals(False)
+            return
+
+        disc.professor_id = novo_prof
+        disc.eh_aula_extra = eh_extra
+        self.db.save_disciplina(disc)
+        self._load_turma_details()
+        self.data_changed.emit()
+
+    def _delete_disciplina(self, disc_id: int) -> None:
+        self.db.delete_disciplina(disc_id)
+        if self._editing_disc_id == disc_id:
+            self._reset_disc_form()
+        self.refresh()
+        self.data_changed.emit()

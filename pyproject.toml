@@ -1,0 +1,9 @@
+[project]
+name = "ceep-horario"
+version = "1.0.0"
+description = "Aplicativo desktop para construção inteligente de horários escolares sem choques"
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

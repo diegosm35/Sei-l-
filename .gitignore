@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Virtual environments
+.venv/
+venv/
+
+# PyInstaller / Build artifacts
+build/
+dist/
+
+# Local databases & IDE
+*.db
+*.sqlite
+*.sqlite3
+.vscode/
+.idea/
