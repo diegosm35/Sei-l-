@@ -113,7 +113,7 @@ class TabConfig(QWidget):
         lay.setSpacing(10)
 
         texto = QLabel(
-            "Antes de criar um novo projeto, carregar o exemplo, gerar um horário por cima de outro ou importar, "
+            "Antes de criar um novo projeto, gerar um horário por cima de outro ou importar, "
             "o programa guarda uma cópia dos dados na pasta 'Copias de Seguranca', dentro da pasta do programa."
         )
         texto.setWordWrap(True)

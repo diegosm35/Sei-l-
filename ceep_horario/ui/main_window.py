@@ -111,7 +111,6 @@ class MainWindow(QMainWindow):
         for botao in self.nav_buttons[:4]:
             r_lay.addWidget(botao)
         r_lay.addStretch()
-        r_lay.addWidget(self.nav_buttons[4])
 
         def acao(texto: str, dica: str, funcao) -> QPushButton:
             botao = QPushButton(texto)
@@ -121,6 +120,7 @@ class MainWindow(QMainWindow):
             r_lay.addWidget(botao)
             return botao
 
+        self.btn_novo = acao("Novo projeto", "Limpa os cadastros para começar uma escola do zero", self._new_project)
         self.btn_rel_aulas = acao(
             "Relatório de aulas",
             "Exibe quantas aulas cada professor está programado, total da escola, aulas normais e aulas extras",
@@ -131,12 +131,7 @@ class MainWindow(QMainWindow):
             "Usa IA integrada para identificar professores, aulas, turmas e disciplinas em arquivos Excel ou PDF",
             lambda: self._open_import_ai_dialog(),
         )
-        self.btn_demo = acao(
-            "Carregar exemplo",
-            "Carrega cenário demonstrativo completo com 3 turnos, 10 professores e 5 turmas",
-            self._load_demo,
-        )
-        self.btn_novo = acao("Novo projeto", "Limpa os cadastros para começar uma escola do zero", self._new_project)
+        r_lay.addWidget(self.nav_buttons[4])
         main_lay.addWidget(rail)
 
         # --------------------------------------------------------------
@@ -274,28 +269,6 @@ class MainWindow(QMainWindow):
         self.tab_escola.commit_pending_changes()
         dlg = RelatorioAulasDialog(self.db, parent=self)
         dlg.exec()
-
-    def _load_demo(self) -> None:
-        resp = QMessageBox.question(
-            self,
-            "Carregar Exemplo CEEP",
-            "Isso substituirá os dados atuais por um exemplo demonstrativo completo "
-            "(3 turnos individualizados, 10 professores com Ranking 1–10 e 5 turmas técnicas).\n\n"
-            "Uma cópia dos dados atuais será guardada antes (veja em Configurações). Deseja continuar?",
-        )
-        if resp == QMessageBox.StandardButton.Yes:
-            self.tab_escola.commit_pending_changes()
-            if not guardar_copia(self, self.db, "antes_do_exemplo"):
-                return
-            self.db.load_sample_ceep_data()
-            self._refresh_all_tabs()
-            self.tabs.setCurrentIndex(3)
-            QMessageBox.information(
-                self,
-                "Exemplo Carregado",
-                "Cenário demonstrativo carregado! Explore as abas 1, 2 e 3 ou clique em "
-                "'Gerar Horário Sem Choques' na Aba 4.",
-            )
 
     def _export_backup(self) -> None:
         self.tab_escola.commit_pending_changes()
