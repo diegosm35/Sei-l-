@@ -361,10 +361,6 @@ class TabTurmas(QWidget):
         row_b1.addWidget(self.btn_del_turma)
         llay.addLayout(row_b1)
 
-        self.btn_add_matriz = QPushButton("Adicionar Matriz do Curso (PDF)...")
-        self.btn_add_matriz.clicked.connect(lambda: adicionar_matrizes(self, self.db))
-        llay.addWidget(self.btn_add_matriz)
-
         self.btn_bncc = QPushButton("+ Carregar BNCC na Turma")
         self.btn_bncc.clicked.connect(self._carregar_bncc_na_turma)
         llay.addWidget(self.btn_bncc)
