@@ -301,7 +301,6 @@ class TabTurmas(QWidget):
 
     data_changed = Signal()
     import_ai_requested = Signal()
-    report_carga_requested = Signal()
 
     def __init__(self, db: Database, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -370,18 +369,11 @@ class TabTurmas(QWidget):
         self.btn_bncc.clicked.connect(self._carregar_bncc_na_turma)
         llay.addWidget(self.btn_bncc)
 
-        self.btn_duplicar = QPushButton("Duplicar Matriz desta Turma...")
-        self.btn_duplicar.clicked.connect(self._duplicar_turma)
-        llay.addWidget(self.btn_duplicar)
 
         self.btn_import_ia = QPushButton("Importar Excel / PDF com IA")
         self.btn_import_ia.setObjectName("SuccessBtn")
         self.btn_import_ia.clicked.connect(self.import_ai_requested.emit)
         llay.addWidget(self.btn_import_ia)
-
-        self.btn_rel_carga = QPushButton("Relatório de Aulas / Extras")
-        self.btn_rel_carga.clicked.connect(self.report_carga_requested.emit)
-        llay.addWidget(self.btn_rel_carga)
 
         splitter.addWidget(left_card)
 
@@ -1107,49 +1099,6 @@ class TabTurmas(QWidget):
         if resp == QMessageBox.StandardButton.Yes:
             self.db.delete_turma(self._current_turma_id)
             self._current_turma_id = None
-            self.refresh()
-            self.data_changed.emit()
-
-    def _duplicar_turma(self) -> None:
-        if self._current_turma_id is None:
-            return
-        origem_list = [t for t in self.db.list_turmas() if t.id == self._current_turma_id]
-        if not origem_list:
-            return
-        origem = origem_list[0]
-        escola = self.db.get_escola()
-        dlg = TurmaDialog(list(self._turnos_map.values()), nivel_escola=escola.nivel_ensino, parent=self)
-        dlg.setWindowTitle(f"Duplicar Matriz de '{origem.nome}'")
-        dlg.ed_nome.setText(f"{origem.nome} (Cópia)")
-        dlg.chk_bncc.setChecked(False)
-        dlg.chk_bncc.setVisible(False)
-        idx = dlg.cmb_turno.findData(origem.turno_id)
-        if idx >= 0:
-            dlg.cmb_turno.setCurrentIndex(idx)
-        contra = dlg.cmb_contra.findData(origem.contraturno_id)
-        if contra >= 0:
-            dlg.cmb_contra.setCurrentIndex(contra)
-            dlg.chk_contra.setChecked(True)
-        if dlg.exec() == QDialog.DialogCode.Accepted:
-            nome, turno_id, _ = dlg.values()
-            nova_id = self.db.save_turma(Turma(id=None, nome=nome, turno_id=turno_id, contraturno_id=dlg.contraturno_id()))
-            for d in self.db.list_disciplinas(turma_id=origem.id):
-                self.db.save_disciplina(
-                    TurmaDisciplina(
-                        id=None,
-                        turma_id=nova_id,
-                        nome=d.nome,
-                        aulas_semanais=d.aulas_semanais,
-                        aulas_fora=d.aulas_fora,
-                        professor_id=d.professor_id,
-                        priorizar_geminacao=d.priorizar_geminacao,
-                        max_aulas_dia=d.max_aulas_dia,
-                        cor=d.cor,
-                        tem_horarios_especificos=d.tem_horarios_especificos,
-                        horarios_especificos=dict(d.horarios_especificos),
-                    )
-                )
-            self._current_turma_id = nova_id
             self.refresh()
             self.data_changed.emit()
 

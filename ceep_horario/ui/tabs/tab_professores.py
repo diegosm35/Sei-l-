@@ -61,7 +61,6 @@ class TabProfessores(QWidget):
 
     data_changed = Signal()
     import_ai_requested = Signal()
-    report_carga_requested = Signal()
 
     def __init__(self, db: Database, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -132,10 +131,6 @@ class TabProfessores(QWidget):
         self.btn_import_ia.setObjectName("SuccessBtn")
         self.btn_import_ia.clicked.connect(self.import_ai_requested.emit)
         llay.addWidget(self.btn_import_ia)
-
-        self.btn_rel_carga = QPushButton("Relatório de Aulas / Extras")
-        self.btn_rel_carga.clicked.connect(self.report_carga_requested.emit)
-        llay.addWidget(self.btn_rel_carga)
 
         splitter.addWidget(left_card)
 

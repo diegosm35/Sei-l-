@@ -401,7 +401,7 @@ def pre_validar_dados(
                         f"{prof.carga_horaria} aula(s) cadastrado na Aba 2."
                     ),
                     acao_recomendada=(
-                        "Consulte o botão 'Relatório de Aulas / Extras' para ver o detalhamento ou ajuste a carga/atribuições."
+                        "Consulte o botão 'Relatório de aulas', no menu lateral, para ver o detalhamento ou ajuste a carga/atribuições."
                     ),
                     entidade_tipo="professor",
                     entidade_id=prof.id,

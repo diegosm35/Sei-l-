@@ -173,8 +173,6 @@ class MainWindow(QMainWindow):
 
         self.tab_professores.import_ai_requested.connect(lambda: self._open_import_ai_dialog("professores"))
         self.tab_turmas.import_ai_requested.connect(lambda: self._open_import_ai_dialog("turmas"))
-        self.tab_professores.report_carga_requested.connect(self._open_relatorio_aulas)
-        self.tab_turmas.report_carga_requested.connect(self._open_relatorio_aulas)
 
         self.tab_config.matrizes_requested.connect(self._open_matrizes)
         self.tab_config.export_requested.connect(self._export_backup)
