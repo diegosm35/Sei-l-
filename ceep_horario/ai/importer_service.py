@@ -9,7 +9,7 @@ from ceep_horario.ai.gemini_parser import analisar_documento_gemini
 from ceep_horario.ai.local_parser import _norm, analisar_documento_local, extrair_lista_dias
 from ceep_horario.ai.readers import ler_documento
 from ceep_horario.ai.schemas import DadosExtraidosDocumento
-from ceep_horario.constants import PALETA_CORES, gerar_horarios_turno
+from ceep_horario.constants import gerar_horarios_turno, proxima_cor
 from ceep_horario.database import Database
 from ceep_horario.models import Professor, Turma, TurmaDisciplina, Turno, clamp_ranking
 
@@ -103,7 +103,6 @@ def aplicar_extracao_no_banco(
     # 1. Professores
     profs_existentes = {_norm(p.nome): p for p in db.list_professores()}
     rankings_usados = {p.ranking for p in profs_existentes.values()}
-    cor_idx = len(profs_existentes)
 
     def next_free_rank() -> int:
         for r in range(1, 151):
@@ -167,7 +166,7 @@ def aplicar_extracao_no_banco(
                 nome=nome,
                 apelido=apelido,
                 carga_horaria=max(1, int(pe.carga_horaria or 20)),
-                cor=PALETA_CORES[cor_idx % len(PALETA_CORES)],
+                cor=proxima_cor([p.cor for p in profs_existentes.values()]),
                 ranking=rank,
                 dias_trabalho=dias_idx,
                 turnos_trabalho=turnos_ids,
@@ -175,7 +174,6 @@ def aplicar_extracao_no_banco(
             )
             novo_p.id = db.save_professor(novo_p)
             profs_existentes[pk] = novo_p
-            cor_idx += 1
             profs_criados += 1
 
     # 2. Turmas e Disciplinas
@@ -215,7 +213,7 @@ def aplicar_extracao_no_banco(
                     nome=atr.professor.strip(),
                     apelido=" ".join(atr.professor.strip().split()[:2]),
                     carga_horaria=max(20, int(atr.aulas_semanais or 2)),
-                    cor=PALETA_CORES[cor_idx % len(PALETA_CORES)],
+                    cor=proxima_cor([p.cor for p in profs_existentes.values()]),
                     ranking=rank,
                     dias_trabalho=list(t_obj.dias_semana),
                     turnos_trabalho=[t_obj.id],
@@ -223,7 +221,6 @@ def aplicar_extracao_no_banco(
                 )
                 np.id = db.save_professor(np)
                 profs_existentes[pk] = np
-                cor_idx += 1
                 profs_criados += 1
             prof_obj = profs_existentes[pk]
             prof_id = prof_obj.id

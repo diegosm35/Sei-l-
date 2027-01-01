@@ -125,7 +125,9 @@ def test_17_exports_pdf_excel_csv_e_ui_completa(tmp_path: Path) -> None:
     for tab_idx in range(4):
         win.tabs.setCurrentIndex(tab_idx)
         app.processEvents()
-    assert win.tabs.count() == 4
+    assert win.tabs.count() == 5
+    modo = win.tab_horario.cmb_modo_vis
+    modo.setCurrentIndex(modo.findData("turma"))
     assert win.tab_horario.schedule_grid.table.rowCount() >= 5
 
     dlg = ImportAIDialog(db, parent=win)

@@ -162,7 +162,7 @@ def pre_validar_dados(
         )
         return sugestoes, True
 
-    discs_validas = [d for d in disciplinas if d.turma_id in turmas_map and d.aulas_semanais > 0]
+    discs_validas = [d for d in disciplinas if d.turma_id in turmas_map and d.aulas_programadas > 0]
     if not discs_validas:
         sugestoes.append(
             SugestaoConflito(
@@ -196,12 +196,14 @@ def pre_validar_dados(
     # 2. Capacidade semanal de cada turma vs turno
     aulas_por_turma: dict[int, int] = defaultdict(int)
     for d in discs_validas:
-        aulas_por_turma[d.turma_id] += d.aulas_semanais
+        aulas_por_turma[d.turma_id] += d.aulas_programadas
 
     for turma_id, total_turma in aulas_por_turma.items():
         turma = turmas_map[turma_id]
         turno = turnos_map[turma.turno_id]
         cap = turno.total_aulas_semana()
+        if turma.contraturno_id in turnos_map and turma.contraturno_id != turma.turno_id:
+            cap += turnos_map[turma.contraturno_id].total_aulas_semana()
         if total_turma > cap:
             bloqueio_critico = True
             excesso = total_turma - cap
@@ -230,7 +232,7 @@ def pre_validar_dados(
         turma = turmas_map[d.turma_id]
         turno = turnos_map[turma.turno_id]
         espec = d.slots_especificos_validos(turno)
-        if len(espec) < d.aulas_semanais:
+        if len(espec) < d.aulas_programadas:
             bloqueio_critico = True
             sugestoes.append(
                 SugestaoConflito(
@@ -238,11 +240,11 @@ def pre_validar_dados(
                     categoria="horario_especifico",
                     titulo=f"Horários obrigatórios insuficientes para '{d.nome}' ({turma.nome})",
                     descricao=(
-                        f"A disciplina exige {d.aulas_semanais} aula(s) semanais, mas possui apenas "
+                        f"A disciplina exige {d.aulas_programadas} aula(s) semanais, mas possui apenas "
                         f"{len(espec)} horário(s) específico(s) marcado(s)."
                     ),
                     acao_recomendada=(
-                        f"Na Aba 3, marque pelo menos {d.aulas_semanais} horário(s) específico(s) para '{d.nome}' "
+                        f"Na Aba 3, marque pelo menos {d.aulas_programadas} horário(s) específico(s) para '{d.nome}' "
                         "ou desmarque a opção de horário específico."
                     ),
                     entidade_tipo="disciplina",
@@ -254,20 +256,20 @@ def pre_validar_dados(
         if d.professor_id is not None and d.professor_id in profs_map:
             prof = profs_map[d.professor_id]
             intersec = espec & prof.slots_disponiveis_no_turno(turno)
-            if len(intersec) < d.aulas_semanais:
+            if len(intersec) < d.aulas_programadas:
                 bloqueio_critico = True
                 slots_txt = ", ".join(f"{DIA_CURTO[dia]} {a}ª" for dia, a in sorted(espec)[:6])
                 sugestoes.append(
                     SugestaoConflito(
                         severidade="critico",
                         categoria="horario_especifico",
-                        titulo=f"Prof. {prof.nome} indisponível nos horários obrigatórios de '{d.nome}' ({turma.nome})",
+                        titulo=f"Prof. {prof.nome_exibicao} indisponível nos horários obrigatórios de '{d.nome}' ({turma.nome})",
                         descricao=(
-                            f"A disciplina '{d.nome}' exige {d.aulas_semanais} aula(s) nos horários [{slots_txt}], "
-                            f"mas o(a) Prof. {prof.nome} só tem {len(intersec)} horário(s) livre(s) nessa janela."
+                            f"A disciplina '{d.nome}' exige {d.aulas_programadas} aula(s) nos horários [{slots_txt}], "
+                            f"mas o(a) Prof. {prof.nome_exibicao} só tem {len(intersec)} horário(s) livre(s) nessa janela."
                         ),
                         acao_recomendada=(
-                            f"Libere os horários [{slots_txt}] para Prof. {prof.nome} na Aba 2, amplie os horários "
+                            f"Libere os horários [{slots_txt}] para Prof. {prof.nome_exibicao} na Aba 2, amplie os horários "
                             f"permitidos da disciplina na Aba 3 ou escolha outro professor."
                         ),
                         entidade_tipo="professor",
@@ -284,9 +286,11 @@ def pre_validar_dados(
         if d.professor_id is None or d.professor_id not in profs_map:
             continue
         turma = turmas_map[d.turma_id]
-        aulas_prof_turno[(d.professor_id, turma.turno_id)] += d.aulas_semanais
-        discs_prof_turno[(d.professor_id, turma.turno_id)].append(d)
-        aulas_prof_total[d.professor_id] += d.aulas_semanais
+        # Com contraturno a aula tem dois turnos possíveis: não dá para cobrar tudo do principal.
+        if len(turma.turnos_ids()) == 1 or d.tem_horarios_especificos:
+            aulas_prof_turno[(d.professor_id, turma.turno_id)] += d.aulas_programadas
+            discs_prof_turno[(d.professor_id, turma.turno_id)].append(d)
+        aulas_prof_total[d.professor_id] += d.aulas_programadas
 
     for (prof_id, turno_id), qtd_necessaria in aulas_prof_turno.items():
         prof = profs_map[prof_id]
@@ -311,13 +315,13 @@ def pre_validar_dados(
                 SugestaoConflito(
                     severidade="critico",
                     categoria="disponibilidade",
-                    titulo=f"Prof. {prof.nome} não atua no turno {turno.nome}",
+                    titulo=f"Prof. {prof.nome_exibicao} não atua no turno {turno.nome}",
                     descricao=(
                         f"O(a) professor(a) está atribuído(a) a {qtd_necessaria} aula(s) no turno {turno.nome} "
                         f"({discs_nomes}), porém esse turno não está habilitado na sua atuação."
                     ),
                     acao_recomendada=(
-                        f"Ative o turno {turno.nome} no cadastro/questionário do(a) Prof. {prof.nome} (Aba 2) ou "
+                        f"Ative o turno {turno.nome} no cadastro/questionário do(a) Prof. {prof.nome_exibicao} (Aba 2) ou "
                         f"reatribua essas disciplinas na Aba 3.{dica_cand}"
                     ),
                     entidade_tipo="professor",
@@ -346,7 +350,7 @@ def pre_validar_dados(
                 SugestaoConflito(
                     severidade="critico",
                     categoria="disponibilidade",
-                    titulo=f"Prof. {prof.nome} com horários insuficientes no turno {turno.nome}",
+                    titulo=f"Prof. {prof.nome_exibicao} com horários insuficientes no turno {turno.nome}",
                     descricao=(
                         f"Precisa lecionar {qtd_necessaria} aula(s) no turno {turno.nome}, mas possui apenas "
                         f"{qtd_disp} horário(s) disponível(is) (faltam {faltam} horário(s))."
@@ -369,13 +373,13 @@ def pre_validar_dados(
                     SugestaoConflito(
                         severidade="critico",
                         categoria="limite_dias_turnos",
-                        titulo=f"Limite de dias/turnos de Prof. {prof.nome} impede alocar {total_atrib} aulas",
+                        titulo=f"Limite de dias/turnos de Prof. {prof.nome_exibicao} impede alocar {total_atrib} aulas",
                         descricao=(
                             f"Com a regra rigorosa de no máximo {len(caps)} dia(s) e turnos por dia {caps}, "
                             f"cabem no máximo {cap_perfil} aula(s), mas há {total_atrib} aula(s) atribuídas."
                         ),
                         acao_recomendada=(
-                            f"Na Aba 2 (Questionário de Atuação de {prof.nome}), amplie o número de dias/turnos "
+                            f"Na Aba 2 (Questionário de Atuação de {prof.nome_exibicao}), amplie o número de dias/turnos "
                             f"ou redistribua {total_atrib - cap_perfil} aula(s) na Aba 3."
                         ),
                         entidade_tipo="professor",
@@ -391,7 +395,7 @@ def pre_validar_dados(
                 SugestaoConflito(
                     severidade="aviso",
                     categoria="carga_horaria",
-                    titulo=f"Prof. {prof.nome} com {total_atrib - prof.carga_horaria} Aula(s) Extra(s)",
+                    titulo=f"Prof. {prof.nome_exibicao} com {total_atrib - prof.carga_horaria} Aula(s) Extra(s)",
                     descricao=(
                         f"Foram programadas {total_atrib} aula(s), superando o limite normal de "
                         f"{prof.carga_horaria} aula(s) cadastrado na Aba 2."
@@ -419,7 +423,7 @@ def _encontrar_professores_candidatos(
         return []
     candidatos: list[tuple[int, str]] = []
     for p in professores:
-        if p.id is None or p.id == excluir_prof_id:
+        if p.id is None or p.id < 0 or p.id == excluir_prof_id:
             continue
         if turno.id not in p.turnos_efetivos():
             continue
@@ -451,7 +455,7 @@ def diagnosticar_inviabilidade_e_sugerir(
     turmas_map = {tm.id: tm for tm in turmas if tm.id is not None and tm.turno_id in turnos_map}
     discs = [
         d for d in disciplinas
-        if d.id is not None and d.turma_id in turmas_map and d.professor_id in profs_map and d.aulas_semanais > 0
+        if d.id is not None and d.turma_id in turmas_map and d.professor_id in profs_map and d.aulas_programadas > 0
     ]
 
     conflitos_turnos = pares_conflito_entre_turnos(list(turnos_map.values()))
@@ -461,30 +465,35 @@ def diagnosticar_inviabilidade_e_sugerir(
     # ETAPA A: Melhor Horário Parcial SEM CHOQUES (cumprindo TODAS as regras rígidas)
     # ------------------------------------------------------------------
     model_parcial = cp_model.CpModel()
-    x: dict[tuple[int, int, int], cp_model.IntVar] = {}
+    x: dict[tuple[int, int, int, int], cp_model.IntVar] = {}
     placed_vars: dict[int, list[cp_model.IntVar]] = defaultdict(list)
     turma_slot_vars: dict[tuple[int, int, int, int], list[cp_model.IntVar]] = defaultdict(list)
     prof_slot_vars: dict[tuple[int, int, int, int], list[cp_model.IntVar]] = defaultdict(list)
 
+    def turnos_de(d: TurmaDisciplina) -> list[Turno]:
+        turma = turmas_map[d.turma_id]
+        ids = [turma.turno_id] if d.tem_horarios_especificos else turma.turnos_ids()
+        return [turnos_map[i] for i in ids if i in turnos_map]
+
     for d in discs:
         turma = turmas_map[d.turma_id]
-        turno = turnos_map[turma.turno_id]
         prof = profs_map[d.professor_id]  # type: ignore[index]
-        slots_permitidos = prof.slots_disponiveis_no_turno(turno)
-        if d.tem_horarios_especificos:
-            slots_permitidos = slots_permitidos & d.slots_especificos_validos(turno)
+        for turno in turnos_de(d):
+            slots_permitidos = prof.slots_disponiveis_no_turno(turno)
+            if d.tem_horarios_especificos:
+                slots_permitidos = slots_permitidos & d.slots_especificos_validos(turno)
 
-        for dia, aula in sorted(slots_permitidos):
-            v = model_parcial.NewBoolVar(f"px_{d.id}_{dia}_{aula}")
-            x[(d.id, dia, aula)] = v  # type: ignore[index]
-            placed_vars[d.id].append(v)  # type: ignore[index]
-            turma_slot_vars[(turno.id, turma.id, dia, aula)].append(v)  # type: ignore[index]
-            prof_slot_vars[(turno.id, prof.id, dia, aula)].append(v)  # type: ignore[index]
+            for dia, aula in sorted(slots_permitidos):
+                v = model_parcial.NewBoolVar(f"px_{d.id}_{turno.id}_{dia}_{aula}")
+                x[(d.id, turno.id, dia, aula)] = v  # type: ignore[index]
+                placed_vars[d.id].append(v)  # type: ignore[index]
+                turma_slot_vars[(turno.id, turma.id, dia, aula)].append(v)  # type: ignore[index]
+                prof_slot_vars[(turno.id, prof.id, dia, aula)].append(v)  # type: ignore[index]
 
     for d in discs:
         vars_d = placed_vars.get(d.id, [])  # type: ignore[arg-type]
         if vars_d:
-            model_parcial.Add(sum(vars_d) <= d.aulas_semanais)
+            model_parcial.Add(sum(vars_d) <= d.aulas_programadas)
 
     for vars_slot in turma_slot_vars.values():
         if len(vars_slot) > 1:
@@ -517,27 +526,28 @@ def diagnosticar_inviabilidade_e_sugerir(
         prof = profs_map[d.professor_id]  # type: ignore[index]
         peso_rank = prof.peso_ranking
         peso_aula = 10000 + 25 * peso_rank
-        turma = turmas_map[d.turma_id]
-        turno = turnos_map[turma.turno_id]
-        prefs_set = prof.slots_preferenciais_no_turno(turno)
-
         for v in placed_vars.get(d.id, []):  # type: ignore[arg-type]
             obj_terms.append(peso_aula * v)
-        for dia, aula in prefs_set:
-            vp = x.get((d.id, dia, aula))  # type: ignore[arg-type]
-            if vp is not None:
-                obj_terms.append((10 + peso_rank) * vp)
-        if d.priorizar_geminacao and d.aulas_semanais >= 2:
-            for dia in turno.dias_semana:
-                max_a = turno.aulas_no_dia(dia)
-                for a in range(1, max_a):
-                    v1 = x.get((d.id, dia, a))  # type: ignore[arg-type]
-                    v2 = x.get((d.id, dia, a + 1))  # type: ignore[arg-type]
-                    if v1 is not None and v2 is not None:
-                        pv = model_parcial.NewBoolVar(f"pp_{d.id}_{dia}_{a}")
-                        model_parcial.Add(pv <= v1)
-                        model_parcial.Add(pv <= v2)
-                        obj_terms.append(80 * pv)
+        turma = turmas_map[d.turma_id]
+        for turno in turnos_de(d):
+            if turno.id != turma.turno_id:
+                for chave, v in x.items():
+                    if chave[0] == d.id and chave[1] == turno.id:
+                        obj_terms.append(-(3000 + 20 * chave[3]) * v)
+            for dia, aula in prof.slots_preferenciais_no_turno(turno):
+                vp = x.get((d.id, turno.id, dia, aula))  # type: ignore[arg-type]
+                if vp is not None:
+                    obj_terms.append((10 + peso_rank) * vp)
+            if d.priorizar_geminacao and d.aulas_programadas >= 2:
+                for dia in turno.dias_semana:
+                    for a in range(1, turno.aulas_no_dia(dia)):
+                        v1 = x.get((d.id, turno.id, dia, a))  # type: ignore[arg-type]
+                        v2 = x.get((d.id, turno.id, dia, a + 1))  # type: ignore[arg-type]
+                        if v1 is not None and v2 is not None:
+                            pv = model_parcial.NewBoolVar(f"pp_{d.id}_{turno.id}_{dia}_{a}")
+                            model_parcial.Add(pv <= v1)
+                            model_parcial.Add(pv <= v2)
+                            obj_terms.append(80 * pv)
 
     if obj_terms:
         model_parcial.Maximize(sum(obj_terms))
@@ -552,13 +562,12 @@ def diagnosticar_inviabilidade_e_sugerir(
 
     if status_parcial in (cp_model.OPTIMAL, cp_model.FEASIBLE):
         aloc_count: dict[int, int] = defaultdict(int)
-        for (d_id, dia, aula), v in x.items():
+        for (d_id, turno_id, dia, aula), v in x.items():
             if solver.Value(v) == 1:
                 d_obj = next(item for item in discs if item.id == d_id)
-                tm_obj = turmas_map[d_obj.turma_id]
                 slots_parciais.append(
                     HorarioSlot(
-                        turno_id=tm_obj.turno_id,
+                        turno_id=turno_id,
                         turma_id=d_obj.turma_id,
                         disciplina_id=d_id,
                         professor_id=d_obj.professor_id,  # type: ignore[arg-type]
@@ -570,7 +579,7 @@ def diagnosticar_inviabilidade_e_sugerir(
 
         for d in discs:
             colocadas = aloc_count.get(d.id, 0)  # type: ignore[arg-type]
-            if colocadas < d.aulas_semanais:
+            if colocadas < d.aulas_programadas:
                 turma = turmas_map[d.turma_id]
                 turno = turnos_map[turma.turno_id]
                 prof = profs_map[d.professor_id]  # type: ignore[index]
@@ -583,11 +592,11 @@ def diagnosticar_inviabilidade_e_sugerir(
                         "turno": turno.nome,
                         "turno_id": turno.id,
                         "professor_id": prof.id,
-                        "professor": prof.nome,
+                        "professor": prof.nome_exibicao,
                         "professor_ranking": prof.ranking,
-                        "aulas_esperadas": d.aulas_semanais,
+                        "aulas_esperadas": d.aulas_programadas,
                         "aulas_alocadas": colocadas,
-                        "aulas_faltando": d.aulas_semanais - colocadas,
+                        "aulas_faltando": d.aulas_programadas - colocadas,
                         "tem_horarios_especificos": d.tem_horarios_especificos,
                         "prof_tem_limite_dias": prof.tem_limite_dias_turnos,
                     }
@@ -597,7 +606,7 @@ def diagnosticar_inviabilidade_e_sugerir(
     # ETAPA B: Solver de Relaxamento Mínimo (respeitando Ranking 1-150)
     # ------------------------------------------------------------------
     model_relax = cp_model.CpModel()
-    rx: dict[tuple[int, int, int], cp_model.IntVar] = {}
+    rx: dict[tuple[int, int, int, int], cp_model.IntVar] = {}
     r_turma_slot: dict[tuple[int, int, int, int], list[cp_model.IntVar]] = defaultdict(list)
     r_prof_slot: dict[tuple[int, int, int, int], list[cp_model.IntVar]] = defaultdict(list)
     unlock_day_vars: dict[tuple[int, int, int], cp_model.IntVar] = {}
@@ -606,38 +615,40 @@ def diagnosticar_inviabilidade_e_sugerir(
 
     for d in discs:
         turma = turmas_map[d.turma_id]
-        turno = turnos_map[turma.turno_id]
         prof = profs_map[d.professor_id]  # type: ignore[index]
-        disp_set = prof.slots_disponiveis_no_turno(turno)
-        spec_set = d.slots_especificos_validos(turno) if d.tem_horarios_especificos else None
         vars_d = []
 
-        for dia, aula in turno.slots_validos():
-            v = model_relax.NewBoolVar(f"rx_{d.id}_{dia}_{aula}")
-            rx[(d.id, dia, aula)] = v  # type: ignore[index]
-            vars_d.append(v)
-            r_turma_slot[(turno.id, turma.id, dia, aula)].append(v)  # type: ignore[index]
-            r_prof_slot[(turno.id, prof.id, dia, aula)].append(v)  # type: ignore[index]
+        # Horários obrigatórios fora do turno principal não existem: ali o relaxamento usa só ele.
+        for turno in turnos_de(d):
+            disp_set = prof.slots_disponiveis_no_turno(turno)
+            spec_set = d.slots_especificos_validos(turno) if d.tem_horarios_especificos else None
 
-            if (dia, aula) not in disp_set:
-                u_slot_key = (prof.id, turno.id, dia, aula)  # type: ignore[misc]
-                if u_slot_key not in unlock_slot_vars:
-                    unlock_slot_vars[u_slot_key] = model_relax.NewBoolVar(
-                        f"us_{prof.id}_{turno.id}_{dia}_{aula}"
-                    )
-                model_relax.Add(v <= unlock_slot_vars[u_slot_key])
+            for dia, aula in turno.slots_validos():
+                v = model_relax.NewBoolVar(f"rx_{d.id}_{turno.id}_{dia}_{aula}")
+                rx[(d.id, turno.id, dia, aula)] = v  # type: ignore[index]
+                vars_d.append(v)
+                r_turma_slot[(turno.id, turma.id, dia, aula)].append(v)  # type: ignore[index]
+                r_prof_slot[(turno.id, prof.id, dia, aula)].append(v)  # type: ignore[index]
 
-                u_day_key = (prof.id, turno.id, dia)  # type: ignore[misc]
-                if u_day_key not in unlock_day_vars:
-                    unlock_day_vars[u_day_key] = model_relax.NewBoolVar(
-                        f"ud_{prof.id}_{turno.id}_{dia}"
-                    )
-                model_relax.Add(unlock_slot_vars[u_slot_key] <= unlock_day_vars[u_day_key])
+                if (dia, aula) not in disp_set:
+                    u_slot_key = (prof.id, turno.id, dia, aula)  # type: ignore[misc]
+                    if u_slot_key not in unlock_slot_vars:
+                        unlock_slot_vars[u_slot_key] = model_relax.NewBoolVar(
+                            f"us_{prof.id}_{turno.id}_{dia}_{aula}"
+                        )
+                    model_relax.Add(v <= unlock_slot_vars[u_slot_key])
 
-            if spec_set is not None and (dia, aula) not in spec_set:
-                unlock_disc_spec_vars[d.id].append(v)  # type: ignore[index]
+                    u_day_key = (prof.id, turno.id, dia)  # type: ignore[misc]
+                    if u_day_key not in unlock_day_vars:
+                        unlock_day_vars[u_day_key] = model_relax.NewBoolVar(
+                            f"ud_{prof.id}_{turno.id}_{dia}"
+                        )
+                    model_relax.Add(unlock_slot_vars[u_slot_key] <= unlock_day_vars[u_day_key])
 
-        model_relax.Add(sum(vars_d) == d.aulas_semanais)
+                if spec_set is not None and (dia, aula) not in spec_set:
+                    unlock_disc_spec_vars[d.id].append(v)  # type: ignore[index]
+
+        model_relax.Add(sum(vars_d) == d.aulas_programadas)
 
     for vars_slot in r_turma_slot.values():
         if len(vars_slot) > 1:
@@ -697,13 +708,13 @@ def diagnosticar_inviabilidade_e_sugerir(
                 SugestaoConflito(
                     severidade="sugestao",
                     categoria="ranking",
-                    titulo=f"Ajustar horário de Prof. {prof.nome} (Ranking #{prof.ranking}) no turno {turno.nome}",
+                    titulo=f"Ajustar horário de Prof. {prof.nome_exibicao} (Ranking #{prof.ranking}) no turno {turno.nome}",
                     descricao=(
                         f"Respeitando a prioridade do Ranking (1–150), os professores melhor posicionados mantiveram seus horários. "
-                        f"Liberar {total_slots_novos} horário(s) para Prof. {prof.nome} (#{prof.ranking}) resolve o choque."
+                        f"Liberar {total_slots_novos} horário(s) para Prof. {prof.nome_exibicao} (#{prof.ranking}) resolve o choque."
                     ),
                     acao_recomendada=(
-                        f"Na Aba 2 (Professores), libere para {prof.nome} (#{prof.ranking}) no turno {turno.nome}: "
+                        f"Na Aba 2 (Professores), libere para {prof.nome_exibicao} (#{prof.ranking}) no turno {turno.nome}: "
                         + "; ".join(partes_dias)
                         + "."
                     ),
@@ -750,13 +761,13 @@ def diagnosticar_inviabilidade_e_sugerir(
                     SugestaoConflito(
                         severidade="sugestao",
                         categoria="limite_dias_turnos",
-                        titulo=f"Revisar limite de dias/turnos do Prof. {p_lim.nome} (#{p_lim.ranking})",
+                        titulo=f"Revisar limite de dias/turnos do Prof. {p_lim.nome_exibicao} (#{p_lim.ranking})",
                         descricao=(
                             f"O questionário rigoroso ({len(caps)} dia(s), turnos por dia {caps}) impediu o encaixe "
                             "simultâneo de todas as aulas sem gerar choque com outras turmas."
                         ),
                         acao_recomendada=(
-                            f"Na Aba 2, amplie em +1 dia ou +1 turno o limite de atuação do(a) Prof. {p_lim.nome} "
+                            f"Na Aba 2, amplie em +1 dia ou +1 turno o limite de atuação do(a) Prof. {p_lim.nome_exibicao} "
                             "ou redistribua parte das disciplinas na Aba 3."
                         ),
                         entidade_tipo="professor",
@@ -788,8 +799,8 @@ def diagnosticar_inviabilidade_e_sugerir(
     aulas_prof_total: dict[int, int] = defaultdict(int)
     for d in discs:
         tm = turmas_map[d.turma_id]
-        aulas_prof_turno[(d.professor_id, tm.turno_id)] += d.aulas_semanais  # type: ignore[index]
-        aulas_prof_total[d.professor_id] += d.aulas_semanais  # type: ignore[index]
+        aulas_prof_turno[(d.professor_id, tm.turno_id)] += d.aulas_programadas  # type: ignore[index]
+        aulas_prof_total[d.professor_id] += d.aulas_programadas  # type: ignore[index]
 
     for item in nao_alocadas[:6]:
         turno = turnos_map[item["turno_id"]]

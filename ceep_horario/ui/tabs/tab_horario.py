@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
+    QDialog,
+    QDialogButtonBox,
     QFileDialog,
     QFrame,
     QHBoxLayout,
@@ -29,6 +33,7 @@ from ceep_horario.database import Database
 from ceep_horario.export.excel_exporter import exportar_csv, exportar_excel
 from ceep_horario.export.pdf_exporter import exportar_pdf_completo
 from ceep_horario.models import (
+    SEM_PROFESSOR,
     HorarioSlot,
     Professor,
     ResultadoGeracao,
@@ -37,15 +42,68 @@ from ceep_horario.models import (
     TurmaDisciplina,
     Turno,
 )
-from ceep_horario.solver.engine import GeradorHorario
+from ceep_horario.solver import edicao
+from ceep_horario.solver.engine import GeradorHorario, turnos_ligados
 from ceep_horario.solver.validator import validar_horario, validar_troca_manual
 from ceep_horario.ui.widgets.schedule_grid import ScheduleGridWidget
+from ceep_horario.ui.copias import guardar_copia
+from ceep_horario.ui.dialogs.editor_horario import EditorHorario
+
+
+class EscolherTurnoDialog(QDialog):
+    """Janela do botão Gerar: marca os turnos a gerar, em qualquer combinação."""
+
+    def __init__(self, turnos: list[Turno], turmas: list[Turma], parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Gerar Horário")
+        self.setMinimumWidth(420)
+        lay = QVBoxLayout(self)
+        lay.addWidget(QLabel("<b>Quais turnos você quer gerar?</b>"))
+
+        self.opcoes: list[tuple[QCheckBox, int]] = []
+        nomes = {t.id: t.nome for t in turnos}
+        for turno in turnos:
+            qtd = sum(1 for tm in turmas if turno.id in tm.turnos_ids())
+            juntos = [nomes[i] for i in sorted(turnos_ligados(turno.id, turmas)) if i != turno.id and i in nomes]
+            texto = f"{turno.nome} ({qtd} turma{'s' if qtd != 1 else ''})"
+            if juntos:
+                texto += f" — gera junto: {', '.join(juntos)} (contraturno)"
+            caixa = QCheckBox(texto)
+            caixa.setEnabled(qtd > 0)
+            caixa.setChecked(qtd > 0)
+            caixa.toggled.connect(self._conferir)
+            self.opcoes.append((caixa, turno.id))
+            lay.addWidget(caixa)
+
+        aviso = QLabel("O horário dos turnos desmarcados continua como está.")
+        aviso.setWordWrap(True)
+        aviso.setObjectName("SubTitle")
+        lay.addWidget(aviso)
+
+        botoes = QDialogButtonBox()
+        self.btn_ok = botoes.addButton("Gerar", QDialogButtonBox.ButtonRole.AcceptRole)
+        self.btn_ok.setDefault(True)
+        botoes.addButton("Cancelar", QDialogButtonBox.ButtonRole.RejectRole)
+        botoes.accepted.connect(self.accept)
+        botoes.rejected.connect(self.reject)
+        lay.addWidget(botoes)
+        self._conferir()
+
+    def _conferir(self) -> None:
+        self.btn_ok.setEnabled(any(c.isChecked() for c, _ in self.opcoes))
+
+    def turnos_escolhidos(self) -> set[int] | None:
+        """None quando tudo o que tem turma está marcado."""
+        if all(c.isChecked() for c, _ in self.opcoes if c.isEnabled()):
+            return None
+        return {tid for c, tid in self.opcoes if c.isChecked()}
 
 
 class SolverWorker(QThread):
     """Executa o motor OR-Tools CP-SAT em thread separada sem travar a interface."""
 
     finished_result = Signal(object)
+    failed = Signal(str)
 
     def __init__(
         self,
@@ -53,11 +111,13 @@ class SolverWorker(QThread):
         professores: list[Professor],
         turmas: list[Turma],
         disciplinas: list[TurmaDisciplina],
-        turno_filtro_id: int | None,
+        turno_filtro_id: set[int] | None,
         tempo_limite: float,
         slots_fixos: list[HorarioSlot],
+        ocupados: list[HorarioSlot],
     ) -> None:
         super().__init__()
+        self._ocupados = ocupados
         self._turnos = turnos
         self._professores = professores
         self._turmas = turmas
@@ -68,14 +128,19 @@ class SolverWorker(QThread):
 
     def run(self) -> None:
         gerador = GeradorHorario(tempo_limite_segundos=self._tempo_limite)
-        resultado = gerador.gerar(
-            turnos=self._turnos,
-            professores=self._professores,
-            turmas=self._turmas,
-            disciplinas=self._disciplinas,
-            turno_filtro_id=self._turno_filtro_id,
-            slots_fixos=self._slots_fixos,
-        )
+        try:
+            resultado = gerador.gerar(
+                turnos=self._turnos,
+                professores=self._professores,
+                turmas=self._turmas,
+                disciplinas=self._disciplinas,
+                turno_filtro_id=self._turno_filtro_id,
+                slots_fixos=self._slots_fixos,
+                ocupados=self._ocupados,
+            )
+        except Exception as exc:  # sem isto a barra de progresso fica girando para sempre
+            self.failed.emit(f"{type(exc).__name__}: {exc}")
+            return
         self.finished_result.emit(resultado)
 
 
@@ -89,6 +154,7 @@ class TabHorario(QWidget):
         self.db = db
         self._worker: SolverWorker | None = None
         self._ultimo_resultado: ResultadoGeracao | None = None
+        self._turnos_a_gerar: set[int] | None = None  # None = todos
         self._turnos_map: dict[int, Turno] = {}
         self._profs_map: dict[int, Professor] = {}
         self._turmas_map: dict[int, Turma] = {}
@@ -115,11 +181,6 @@ class TabHorario(QWidget):
         row_gen = QHBoxLayout()
         row_gen.setSpacing(10)
 
-        row_gen.addWidget(QLabel("Escopo:"))
-        self.cmb_escopo = QComboBox()
-        self.cmb_escopo.setMinimumWidth(190)
-        row_gen.addWidget(self.cmb_escopo)
-
         row_gen.addWidget(QLabel("Tempo máx. busca:"))
         self.cmb_tempo = QComboBox()
         self.cmb_tempo.addItem("Rápido (6s)", 6.0)
@@ -136,8 +197,13 @@ class TabHorario(QWidget):
 
         self.btn_gerar = QPushButton("Gerar Horário Sem Choques")
         self.btn_gerar.setObjectName("GenerateBtn")
-        self.btn_gerar.clicked.connect(self._start_generation)
+        self.btn_gerar.clicked.connect(self._escolher_e_gerar)
         row_gen.addWidget(self.btn_gerar)
+
+        self.btn_editar = QPushButton("Editar Horário")
+        self.btn_editar.setObjectName("PrimaryBtn")
+        self.btn_editar.clicked.connect(self._abrir_editor)
+        row_gen.addWidget(self.btn_editar)
         cc_lay.addLayout(row_gen)
 
         self.progress = QProgressBar()
@@ -150,8 +216,8 @@ class TabHorario(QWidget):
         kpi_row = QHBoxLayout()
         kpi_row.setSpacing(10)
         self.kpi_choques = self._make_kpi_card("Status de Choques", "Aguardando", "#64748B")
-        self.kpi_alocadas = self._make_kpi_card("Aulas Alocadas", "0 / 0", "#2563EB")
-        self.kpi_geminacao = self._make_kpi_card("Aulas Geminadas", "—", "#059669")
+        self.kpi_alocadas = self._make_kpi_card("Aulas Alocadas", "0 / 0", "#1F6F6A")
+        self.kpi_geminacao = self._make_kpi_card("Aulas Geminadas", "—", "#2F7D4F")
         self.kpi_ranking = self._make_kpi_card("Preferências (Ranking)", "—", "#0891B2")
         self.kpi_janelas = self._make_kpi_card("Janelas de Professores", "—", "#7C3AED")
         for card_k in (self.kpi_choques, self.kpi_alocadas, self.kpi_geminacao, self.kpi_ranking, self.kpi_janelas):
@@ -182,6 +248,7 @@ class TabHorario(QWidget):
         bar_view.setSpacing(8)
         bar_view.addWidget(QLabel("Visualizar:"))
         self.cmb_modo_vis = QComboBox()
+        self.cmb_modo_vis.addItem("Grade da Semana", "semana")  # padrão ao abrir
         self.cmb_modo_vis.addItem("Por Turma", "turma")
         self.cmb_modo_vis.addItem("Por Professor", "professor")
         self.cmb_modo_vis.addItem("Visão Geral do Turno", "turno")
@@ -191,7 +258,7 @@ class TabHorario(QWidget):
 
         self.cmb_item_vis = QComboBox()
         self.cmb_item_vis.setMinimumWidth(240)
-        self.cmb_item_vis.currentIndexChanged.connect(self._render_current_view)
+        self.cmb_item_vis.currentIndexChanged.connect(self._on_item_changed)
         bar_view.addWidget(self.cmb_item_vis, 1)
 
         self.cmb_turno_prof = QComboBox()
@@ -199,6 +266,7 @@ class TabHorario(QWidget):
         self.cmb_turno_prof.setVisible(False)
         self.cmb_turno_prof.currentIndexChanged.connect(self._render_current_view)
         bar_view.addWidget(self.cmb_turno_prof)
+        bar_view.addStretch(0)
         glay.addLayout(bar_view)
 
         bar_exp = QHBoxLayout()
@@ -206,7 +274,7 @@ class TabHorario(QWidget):
         lbl_exp = QLabel("Exportar horário:")
         lbl_exp.setObjectName("SubTitle")
         bar_exp.addWidget(lbl_exp)
-        btn_pdf_atual = QPushButton("PDF (Visão Atual)")
+        self.btn_pdf_atual = btn_pdf_atual = QPushButton("PDF (Visão Atual)")
         btn_pdf_atual.clicked.connect(lambda: self._export_pdf(completo=False))
         btn_pdf_all = QPushButton("PDF Completo (Escola)")
         btn_pdf_all.setObjectName("PrimaryBtn")
@@ -234,6 +302,9 @@ class TabHorario(QWidget):
         self.tbl_geral.setAlternatingRowColors(True)
         self.stack_view.addWidget(self.tbl_geral)
 
+        self.grade_semana = EditorHorario(self.db, self, somente_ver=True)
+        self.stack_view.addWidget(self.grade_semana)
+
         glay.addWidget(self.stack_view, 1)
         self.splitter.addWidget(card_grid)
 
@@ -250,6 +321,7 @@ class TabHorario(QWidget):
 
         self.sug_scroll = QScrollArea()
         self.sug_scroll.setWidgetResizable(True)
+        self.sug_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.sug_scroll.setStyleSheet("QScrollArea { border: none; background: transparent; }")
         self.sug_container = QWidget()
         self.sug_layout = QVBoxLayout(self.sug_container)
@@ -267,7 +339,7 @@ class TabHorario(QWidget):
     def _make_kpi_card(self, titulo: str, valor: str, accent: str) -> QFrame:
         f = QFrame()
         f.setStyleSheet(
-            f"QFrame {{ background: #F8FAFC; border: 1px solid #E2E8F0; border-left: 4px solid {accent}; "
+            f"QFrame {{ background: #FFFFFF; border: 1px solid #E4E0D6; "
             f"border-radius: 8px; }}"
         )
         lay = QVBoxLayout(f)
@@ -277,7 +349,7 @@ class TabHorario(QWidget):
         lt.setStyleSheet("font-size: 8.5pt; color: #475569; font-weight: 600; border: none; background: transparent;")
         lv = QLabel(valor)
         lv.setObjectName("kpiValue")
-        lv.setStyleSheet(f"font-size: 12pt; color: {accent}; font-weight: 700; border: none; background: transparent;")
+        lv.setStyleSheet(f"font-size: 14pt; color: {accent}; font-weight: 700; border: none; background: transparent;")
         lay.addWidget(lt)
         lay.addWidget(lv)
         return f
@@ -285,13 +357,13 @@ class TabHorario(QWidget):
     @staticmethod
     def _set_kpi(card: QFrame, valor: str, accent: str) -> None:
         card.setStyleSheet(
-            f"QFrame {{ background: #F8FAFC; border: 1px solid #E2E8F0; border-left: 4px solid {accent}; "
+            f"QFrame {{ background: #FFFFFF; border: 1px solid #E4E0D6; "
             f"border-radius: 8px; }}"
         )
         lv = card.findChild(QLabel, "kpiValue")
         if lv:
             lv.setText(valor)
-            lv.setStyleSheet(f"font-size: 12pt; color: {accent}; font-weight: 700; border: none; background: transparent;")
+            lv.setStyleSheet(f"font-size: 14pt; color: {accent}; font-weight: 700; border: none; background: transparent;")
 
     # ------------------------------------------------------------------
     # REFRESH
@@ -308,25 +380,15 @@ class TabHorario(QWidget):
         self._discs_map = {d.id: d for d in discs if d.id is not None and d.turma_id in self._turmas_map}
         self._slots_cache = self.db.list_horario()
 
-        prev_esc = self.cmb_escopo.currentData()
-        self.cmb_escopo.clear()
-        self.cmb_escopo.addItem("Todos os Turnos Ativos", None)
-        for t in turnos:
-            self.cmb_escopo.addItem(f"Somente Turno {t.nome}", t.id)
-        if prev_esc is not None:
-            idx = self.cmb_escopo.findData(prev_esc)
-            if idx >= 0:
-                self.cmb_escopo.setCurrentIndex(idx)
-
         self._on_view_mode_changed()
         self._refresh_kpis_from_cache()
 
     def _refresh_kpis_from_cache(self) -> None:
         if not self._slots_cache:
             self._set_kpi(self.kpi_choques, "Sem horário", "#64748B")
-            total_esp = sum(d.aulas_semanais for d in self._discs_map.values())
-            self._set_kpi(self.kpi_alocadas, f"0 / {total_esp}", "#2563EB")
-            self._set_kpi(self.kpi_geminacao, "—", "#059669")
+            total_esp = sum(d.aulas_programadas for d in self._discs_map.values())
+            self._set_kpi(self.kpi_alocadas, f"0 / {total_esp}", "#1F6F6A")
+            self._set_kpi(self.kpi_geminacao, "—", "#2F7D4F")
             self._set_kpi(self.kpi_ranking, "—", "#0891B2")
             self._set_kpi(self.kpi_janelas, "—", "#7C3AED")
             if self._ultimo_resultado is None:
@@ -345,14 +407,14 @@ class TabHorario(QWidget):
         elif q.total_aulas_alocadas < q.total_aulas_esperadas:
             self._set_kpi(self.kpi_choques, "PARCIAL (0 Choques)", "#D97706")
         else:
-            self._set_kpi(self.kpi_choques, "0 CHOQUES", "#059669")
+            self._set_kpi(self.kpi_choques, "0 CHOQUES", "#2F7D4F")
 
-        cor_aloc = "#059669" if q.total_aulas_alocadas == q.total_aulas_esperadas else "#D97706"
+        cor_aloc = "#2F7D4F" if q.total_aulas_alocadas == q.total_aulas_esperadas else "#D97706"
         self._set_kpi(self.kpi_alocadas, f"{q.total_aulas_alocadas} / {q.total_aulas_esperadas}", cor_aloc)
         self._set_kpi(
             self.kpi_geminacao,
             f"{q.percentual_geminacao:.1f}% ({q.pares_geminados_alcancados}/{q.pares_geminados_possiveis})",
-            "#2563EB",
+            "#1F6F6A",
         )
         if q.total_aulas_com_preferencia > 0:
             self._set_kpi(
@@ -367,6 +429,14 @@ class TabHorario(QWidget):
     # ------------------------------------------------------------------
     # GERAÇÃO ASSÍNCRONA CP-SAT
     # ------------------------------------------------------------------
+    def _escolher_e_gerar(self) -> None:
+        if self._worker is not None and self._worker.isRunning():
+            return
+        dlg = EscolherTurnoDialog(list(self._turnos_map.values()), list(self._turmas_map.values()), self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self._turnos_a_gerar = dlg.turnos_escolhidos()
+            self._start_generation()
+
     def _start_generation(self) -> None:
         if self._worker is not None and self._worker.isRunning():
             return
@@ -375,7 +445,7 @@ class TabHorario(QWidget):
         profs = list(self._profs_map.values())
         turmas = list(self._turmas_map.values())
         discs = list(self._discs_map.values())
-        turno_filtro = self.cmb_escopo.currentData()
+        turno_filtro = self._turnos_a_gerar
         tempo = float(self.cmb_tempo.currentData() or 12.0)
         fixos = [s for s in self._slots_cache if s.fixo] if self.chk_manter_fixos.isChecked() else []
 
@@ -391,17 +461,31 @@ class TabHorario(QWidget):
             turno_filtro_id=turno_filtro,
             tempo_limite=tempo,
             slots_fixos=fixos,
+            ocupados=list(self._slots_cache),
         )
         self._worker.finished_result.connect(self._on_generation_finished)
+        self._worker.failed.connect(self._on_generation_failed)
         self._worker.start()
+
+    def _on_generation_failed(self, erro: str) -> None:
+        self.btn_gerar.setEnabled(True)
+        self.progress.setVisible(False)
+        self.lbl_status_msg.setText("A geração falhou. O horário anterior foi mantido.")
+        QMessageBox.critical(self, "CEEP Horário", f"Não foi possível gerar o horário.\n\n{erro}")
 
     def _on_generation_finished(self, resultado: ResultadoGeracao) -> None:
         self.btn_gerar.setEnabled(True)
         self.progress.setVisible(False)
         self._ultimo_resultado = resultado
 
-        turno_filtro = self.cmb_escopo.currentData()
-        turno_ids = [int(turno_filtro)] if turno_filtro is not None else None
+        turmas = list(self._turmas_map.values())
+        turno_ids = (
+            sorted(set().union(*(turnos_ligados(i, turmas) for i in self._turnos_a_gerar)))
+            if self._turnos_a_gerar is not None
+            else None
+        )
+        if self.db.list_horario() and not guardar_copia(self, self.db, "antes_de_gerar_horario"):
+            return
         self.db.replace_horario(resultado.slots, turno_ids=turno_ids)
         self._slots_cache = self.db.list_horario()
 
@@ -437,7 +521,7 @@ class TabHorario(QWidget):
                 "exato e sugestões práticas (dias a liberar ou professores candidatos)."
             )
             ld.setWordWrap(True)
-            ld.setStyleSheet("color: #047857; font-size: 9pt; border: none; background: transparent;")
+            ld.setStyleSheet("color: #276A43; font-size: 9pt; border: none; background: transparent;")
             ol.addWidget(lt)
             ol.addWidget(ld)
             self.sug_layout.addWidget(ok_box)
@@ -467,7 +551,7 @@ class TabHorario(QWidget):
 
         palette = {
             "critico": ("#FEF2F2", "#FCA5A5", "#991B1B", "CRÍTICO"),
-            "sugestao": ("#EFF6FF", "#93C5FD", "#1E40AF", "SUGESTÃO"),
+            "sugestao": ("#EEF6F5", "#B9D8D4", "#185A56", "SUGESTÃO"),
             "aviso": ("#FFFBEB", "#FCD34D", "#92400E", "AVISO"),
         }
         for s in sugestoes:
@@ -507,26 +591,21 @@ class TabHorario(QWidget):
         prev_item = self.cmb_item_vis.currentData()
         self.cmb_item_vis.blockSignals(True)
         self.cmb_item_vis.clear()
+        # A grade da semana usa a largura toda e tem o próprio "Ver por".
+        self.cmb_item_vis.setVisible(modo != "semana")
+        self.card_sug.setVisible(modo != "semana")
+        self.btn_pdf_atual.setVisible(modo != "semana")
 
         if modo == "turma":
-            self.cmb_turno_prof.setVisible(False)
             for tm in self._turmas_map.values():
                 tr = self._turnos_map.get(tm.turno_id)
                 self.cmb_item_vis.addItem(f"{tm.nome} ({tr.nome if tr else ''})", tm.id)
         elif modo == "professor":
-            self.cmb_turno_prof.setVisible(True)
+            self.cmb_turno_prof.setVisible(False)  # os turnos aparecem juntos
             for p in sorted(self._profs_map.values(), key=lambda x: (x.ranking, x.nome.lower())):
-                self.cmb_item_vis.addItem(f"#{p.ranking:03d} — {p.nome}", p.id)
-            self.cmb_turno_prof.blockSignals(True)
-            prev_tp = self.cmb_turno_prof.currentData()
-            self.cmb_turno_prof.clear()
-            for tr in self._turnos_map.values():
-                self.cmb_turno_prof.addItem(f"Turno: {tr.nome}", tr.id)
-            if prev_tp is not None:
-                i_tp = self.cmb_turno_prof.findData(prev_tp)
-                if i_tp >= 0:
-                    self.cmb_turno_prof.setCurrentIndex(i_tp)
-            self.cmb_turno_prof.blockSignals(False)
+                self.cmb_item_vis.addItem(f"#{p.ranking:03d} — {p.nome_exibicao}", p.id)
+        elif modo == "semana":
+            self.cmb_turno_prof.setVisible(False)
         else:
             self.cmb_turno_prof.setVisible(False)
             for tr in self._turnos_map.values():
@@ -537,7 +616,33 @@ class TabHorario(QWidget):
             if idx >= 0:
                 self.cmb_item_vis.setCurrentIndex(idx)
         self.cmb_item_vis.blockSignals(False)
+        if modo == "turma":
+            self._on_item_changed()
+        else:
+            self._render_current_view()
+
+    def _on_item_changed(self) -> None:
+        """Na visão por turma, o seletor de turno só aparece para quem tem contraturno."""
+        if self.cmb_modo_vis.currentData() == "turma":
+            item = self.cmb_item_vis.currentData()
+            turma = self._turmas_map.get(int(item)) if item is not None else None
+            ids = [i for i in turma.turnos_ids() if i in self._turnos_map] if turma else []
+            anterior = self.cmb_turno_prof.currentData()
+            self.cmb_turno_prof.blockSignals(True)
+            self.cmb_turno_prof.clear()
+            for i in ids:
+                rotulo = "Turno" if i == turma.turno_id else "Contraturno"
+                self.cmb_turno_prof.addItem(f"{rotulo}: {self._turnos_map[i].nome}", i)
+            self.cmb_turno_prof.setCurrentIndex(max(0, self.cmb_turno_prof.findData(anterior)) if ids else -1)
+            self.cmb_turno_prof.blockSignals(False)
+            self.cmb_turno_prof.setVisible(len(ids) > 1)
         self._render_current_view()
+
+    def _turno_da_turma_na_tela(self, turma: Turma) -> Turno | None:
+        escolhido = self.cmb_turno_prof.currentData()
+        if escolhido not in turma.turnos_ids():
+            escolhido = turma.turno_id
+        return self._turnos_map.get(escolhido)
 
     def _render_current_view(self) -> None:
         modo = self.cmb_modo_vis.currentData()
@@ -549,37 +654,43 @@ class TabHorario(QWidget):
                 self.schedule_grid.table.setRowCount(0)
                 return
             turma = self._turmas_map[int(item_id)]
-            turno = self._turnos_map.get(turma.turno_id)
+            turno = self._turno_da_turma_na_tela(turma)
             if not turno:
                 return
-            slots_tm = [s for s in self._slots_cache if s.turma_id == turma.id]
+            slots_tm = [s for s in self._slots_cache if s.turma_id == turma.id and s.turno_id == turno.id]
             self.schedule_grid.render_turma_grid(
                 turno=turno,
                 slots_turma=slots_tm,
                 profs_map=self._profs_map,
                 discs_map=self._discs_map,
                 interactive=True,
+                conflitos={
+                    (dia, aula): motivo
+                    for (tm_id, turno_id, dia, aula), motivo in edicao.conflitos(
+                        self._slots_cache,
+                        edicao.Contexto(self._turnos_map, self._profs_map, self._turmas_map, self._discs_map),
+                    ).items()
+                    if tm_id == turma.id and turno_id == turno.id
+                },
             )
 
         elif modo == "professor":
             self.stack_view.setCurrentWidget(self.schedule_grid)
-            prof_id = item_id
-            turno_id = self.cmb_turno_prof.currentData()
-            if prof_id is None or turno_id is None:
+            prof = self._profs_map.get(int(item_id)) if item_id is not None else None
+            if not prof or not self._turnos_map:
                 self.schedule_grid.table.setRowCount(0)
                 return
-            prof = self._profs_map.get(int(prof_id))
-            turno = self._turnos_map.get(int(turno_id))
-            if not prof or not turno:
-                return
-            slots_p = [s for s in self._slots_cache if s.professor_id == prof.id and s.turno_id == turno.id]
             self.schedule_grid.render_professor_grid(
-                turno=turno,
+                turnos=list(self._turnos_map.values()),
                 professor=prof,
-                slots_prof=slots_p,
+                slots_prof=[s for s in self._slots_cache if s.professor_id == prof.id],
                 turmas_map=self._turmas_map,
                 discs_map=self._discs_map,
             )
+
+        elif modo == "semana":
+            self.grade_semana.recarregar()
+            self.stack_view.setCurrentWidget(self.grade_semana)
 
         else:
             self.stack_view.setCurrentWidget(self.tbl_geral)
@@ -592,7 +703,7 @@ class TabHorario(QWidget):
             self.tbl_geral.setColumnCount(0)
             return
         turno = self._turnos_map[int(turno_id)]
-        turmas_tr = [tm for tm in self._turmas_map.values() if tm.turno_id == turno.id]
+        turmas_tr = [tm for tm in self._turmas_map.values() if turno.id in tm.turnos_ids()]
         if not turmas_tr:
             self.tbl_geral.setRowCount(0)
             self.tbl_geral.setColumnCount(0)
@@ -618,7 +729,7 @@ class TabHorario(QWidget):
             f0 = it0.font()
             f0.setBold(True)
             it0.setFont(f0)
-            it0.setBackground(QColor("#F1F5F9"))
+            it0.setBackground(QColor("#F1EEE6"))
             self.tbl_geral.setItem(r, 0, it0)
 
             for c, tm in enumerate(turmas_tr, start=1):
@@ -631,7 +742,7 @@ class TabHorario(QWidget):
                 else:
                     dc = self._discs_map.get(s.disciplina_id)
                     pr = self._profs_map.get(s.professor_id)
-                    it = QTableWidgetItem(f"{dc.nome if dc else ''}\n{pr.nome_exibicao if pr else ''}")
+                    it = QTableWidgetItem(f"{dc.nome if dc else ''}\n{pr.nome_exibicao if pr else SEM_PROFESSOR}")
                     it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
                 self.tbl_geral.setItem(r, c, it)
             self.tbl_geral.setRowHeight(r, 42)
@@ -646,7 +757,7 @@ class TabHorario(QWidget):
         if turma_id is None or int(turma_id) not in self._turmas_map:
             return
         turma = self._turmas_map[int(turma_id)]
-        turno = self._turnos_map.get(turma.turno_id)
+        turno = self._turno_da_turma_na_tela(turma)
         if not turno:
             return
 
@@ -677,9 +788,13 @@ class TabHorario(QWidget):
         turma_id = self.cmb_item_vis.currentData()
         if turma_id is None:
             return
+        turma = self._turmas_map.get(int(turma_id))
+        turno = self._turno_da_turma_na_tela(turma) if turma else None
+        if turno is None:
+            return
         alterado = False
         for s in self._slots_cache:
-            if s.turma_id == int(turma_id) and s.dia == dia and s.aula == aula:
+            if s.turma_id == turma.id and s.turno_id == turno.id and s.dia == dia and s.aula == aula:
                 s.fixo = not s.fixo
                 alterado = True
                 break
@@ -687,12 +802,28 @@ class TabHorario(QWidget):
             self.db.replace_horario(self._slots_cache)
             self._render_current_view()
 
+    def _abrir_editor(self) -> None:
+        if not self._turmas_map:
+            QMessageBox.information(self, "CEEP Horário", "Cadastre uma turma antes de editar o horário.")
+            return
+        editor = EditorHorario(self.db, self)
+        editor.setWindowState(Qt.WindowState.WindowMaximized)
+        editor.exec()
+        if editor.alterado:
+            # O diagnóstico da geração anterior não vale mais para a grade editada.
+            self._ultimo_resultado = None
+            self.refresh()
+            self.data_changed.emit()
+
     # ------------------------------------------------------------------
     # EXPORTAÇÃO PDF / EXCEL / CSV
     # ------------------------------------------------------------------
     def _export_pdf(self, completo: bool) -> None:
         if not self._slots_cache:
             QMessageBox.information(self, "CEEP Horário", "Gere um horário antes de exportar.")
+            return
+        if completo:
+            self._export_pdf_separado()
             return
         path, _ = QFileDialog.getSaveFileName(
             self,
@@ -707,19 +838,7 @@ class TabHorario(QWidget):
         modo = self.cmb_modo_vis.currentData()
         item_id = self.cmb_item_vis.currentData()
 
-        if completo:
-            exportar_pdf_completo(
-                output_path=path,
-                escola=escola,
-                turnos=list(self._turnos_map.values()),
-                professores=list(self._profs_map.values()),
-                turmas=list(self._turmas_map.values()),
-                disciplinas=list(self._discs_map.values()),
-                slots=self._slots_cache,
-                incluir_turmas=True,
-                incluir_professores=True,
-            )
-        elif modo == "turma" and item_id is not None:
+        if modo == "turma" and item_id is not None:
             exportar_pdf_completo(
                 output_path=path,
                 escola=escola,
@@ -759,6 +878,41 @@ class TabHorario(QWidget):
             )
 
         QMessageBox.information(self, "CEEP Horário", f"PDF exportado com sucesso:\n{path}")
+
+    def _export_pdf_separado(self) -> None:
+        """A escola inteira em dois arquivos, para imprimir turmas e professores à parte."""
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Exportar PDF Completo (serão criados dois arquivos: Turmas e Professores)",
+            "CEEP_Horario.pdf",
+            "Arquivos PDF (*.pdf)",
+        )
+        if not path:
+            return
+        base = Path(path)
+        arquivos = [base.with_name(f"{base.stem} - {nome}.pdf") for nome in ("Turmas", "Professores")]
+        # A janela de salvar só confere o nome digitado, não os dois que serão criados.
+        existentes = [a.name for a in arquivos if a.exists()]
+        if existentes and QMessageBox.question(
+            self, "CEEP Horário", "Já existe nessa pasta:\n• " + "\n• ".join(existentes) + "\n\nSubstituir?"
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        for arquivo, eh_turmas in zip(arquivos, (True, False)):
+            exportar_pdf_completo(
+                output_path=arquivo,
+                escola=self.db.get_escola(),
+                turnos=list(self._turnos_map.values()),
+                professores=list(self._profs_map.values()),
+                turmas=list(self._turmas_map.values()),
+                disciplinas=list(self._discs_map.values()),
+                slots=self._slots_cache,
+                incluir_turmas=eh_turmas,
+                incluir_professores=not eh_turmas,
+            )
+        QMessageBox.information(
+            self, "CEEP Horário",
+            "Dois PDFs exportados com sucesso:\n" + "\n".join(str(a) for a in arquivos),
+        )
 
     def _export_excel(self) -> None:
         if not self._slots_cache:

@@ -17,12 +17,14 @@ Otimização Multi-Critério (Soft Constraints):
 from __future__ import annotations
 
 from collections import defaultdict, deque
+from dataclasses import replace
 import os
 import time
 
 from ortools.sat.python import cp_model
 
 from ceep_horario.models import (
+    SEM_PROFESSOR,
     HorarioSlot,
     Professor,
     ResultadoGeracao,
@@ -36,7 +38,68 @@ from ceep_horario.solver.diagnostics import (
     diagnosticar_inviabilidade_e_sugerir,
     pre_validar_dados,
 )
-from ceep_horario.solver.validator import pares_conflito_entre_turnos, validar_horario
+from ceep_horario.solver.prioridade import (
+    BONUS_PREFERIDO,
+    PESO_GEMINADA,
+    PESO_VAGO_ANTES,
+    eh_prioritario,
+)
+from ceep_horario.solver.validator import horarios_se_sobrepoem, pares_conflito_entre_turnos, validar_horario
+
+
+def turnos_da_turma(turma: Turma, disc: TurmaDisciplina, turnos_map: dict[int, Turno]) -> list[Turno]:
+    """Turnos onde a disciplina pode cair. Horários obrigatórios valem só no turno principal."""
+    ids = [turma.turno_id] if disc.tem_horarios_especificos else turma.turnos_ids()
+    return [turnos_map[i] for i in ids if i in turnos_map]
+
+
+def turnos_ligados(turno_id: int, turmas: list[Turma]) -> set[int]:
+    """O turno escolhido e os que precisam ser gerados junto por causa de contraturnos."""
+    ligados = {turno_id}
+    mudou = True
+    while mudou:
+        mudou = False
+        for tm in turmas:
+            ids = set(tm.turnos_ids())
+            if ids & ligados and not ids <= ligados:
+                ligados |= ids
+                mudou = True
+    return ligados
+
+
+def _sem_horarios_ocupados(
+    professores: list[Professor],
+    turnos: list[Turno],
+    turnos_alvo: list[Turno],
+    mantidos: list[HorarioSlot],
+) -> list[Professor]:
+    """Ao gerar só alguns turnos, o professor fica indisponível onde os turnos mantidos já o ocupam."""
+    turnos_map = {t.id: t for t in turnos}
+    ajustados: list[Professor] = []
+    for prof in professores:
+        dele = [s for s in mantidos if s.professor_id == prof.id and s.turno_id in turnos_map]
+        if not dele:
+            ajustados.append(prof)
+            continue
+        dias_usados = {s.dia for s in dele}
+        lotado = bool(prof.max_dias_atuacao) and len(dias_usados) >= prof.max_dias_atuacao
+        disponibilidade = dict(prof.disponibilidade)
+        for turno in turnos_alvo:
+            if turno.id not in prof.turnos_efetivos():
+                continue
+            livres: dict[int, list[int]] = {}
+            for dia, aula in sorted(prof.slots_disponiveis_no_turno(turno)):
+                if lotado and dia not in dias_usados:
+                    continue
+                if any(
+                    s.dia == dia and horarios_se_sobrepoem(turno, aula, turnos_map[s.turno_id], s.aula)
+                    for s in dele
+                ):
+                    continue
+                livres.setdefault(dia, []).append(aula)
+            disponibilidade[turno.id] = livres
+        ajustados.append(replace(prof, disponibilidade=disponibilidade))
+    return ajustados
 
 
 class GeradorHorario:
@@ -51,19 +114,83 @@ class GeradorHorario:
         professores: list[Professor],
         turmas: list[Turma],
         disciplinas: list[TurmaDisciplina],
-        turno_filtro_id: int | None = None,
+        turno_filtro_id: int | set[int] | None = None,  # um turno, vários ou todos
         slots_fixos: list[HorarioSlot] | None = None,
+        ocupados: list[HorarioSlot] | None = None,
+    ) -> ResultadoGeracao:
+        """Gera o horário; disciplina sem professor também entra na grade, com professor_id vazio."""
+        conhecidos = {p.id for p in professores}
+        ids_turnos = [t.id for t in turnos if t.id is not None]
+        dias = sorted({d for t in turnos for d in t.dias_semana})
+        provisorios: list[Professor] = []
+        ajustadas: list[TurmaDisciplina] = []
+        for d in disciplinas:
+            if d.id is not None and d.aulas_programadas > 0 and d.professor_id not in conhecidos:
+                provisorios.append(
+                    Professor(
+                        id=-d.id,
+                        nome=SEM_PROFESSOR,
+                        carga_horaria=d.aulas_programadas,
+                        turnos_trabalho=ids_turnos,
+                        dias_trabalho=dias,
+                    )
+                )
+                d = replace(d, professor_id=-d.id)
+            ajustadas.append(d)
+
+        resultado = self._gerar(
+            turnos, professores + provisorios, turmas, ajustadas, turno_filtro_id, slots_fixos, ocupados
+        )
+
+        resultado.slots = [
+            replace(s, professor_id=None) if s.professor_id is not None and s.professor_id < 0 else s
+            for s in resultado.slots
+        ]
+        nomes_turmas = {tm.id: tm.nome for tm in turmas}
+        gerados = {s.disciplina_id for s in resultado.slots}
+        # Disciplina toda fora da grade fica sem professor (None): não entra nesta lista.
+        faltando = [d for d in ajustadas if d.id in gerados and (d.professor_id or 0) < 0]
+        if faltando:
+            lista = ", ".join(f"{d.nome} ({nomes_turmas.get(d.turma_id, '?')})" for d in faltando[:8])
+            extra = f" e mais {len(faltando) - 8}" if len(faltando) > 8 else ""
+            resultado.sugestoes.append(
+                SugestaoConflito(
+                    severidade="aviso",
+                    categoria="cadastro",
+                    titulo=f"{len(faltando)} disciplina(s) no horário sem professor",
+                    descricao=f"Aparecem marcadas como '{SEM_PROFESSOR}': {lista}{extra}.",
+                    acao_recomendada="Escolha o professor no Editar Horário ou na aba de Turmas e Disciplinas.",
+                    entidade_tipo="disciplina",
+                )
+            )
+        return resultado
+
+    def _gerar(
+        self,
+        turnos: list[Turno],
+        professores: list[Professor],
+        turmas: list[Turma],
+        disciplinas: list[TurmaDisciplina],
+        turno_filtro_id: int | set[int] | None = None,  # um turno, vários ou todos
+        slots_fixos: list[HorarioSlot] | None = None,
+        ocupados: list[HorarioSlot] | None = None,
     ) -> ResultadoGeracao:
         inicio = time.perf_counter()
 
+        if isinstance(turno_filtro_id, int):
+            turno_filtro_id = {turno_filtro_id}
+        filtro = None if turno_filtro_id is None else set().union(*(turnos_ligados(i, turmas) for i in turno_filtro_id))
         turnos_alvo = [
             t for t in turnos
-            if t.ativo and t.id is not None and (turno_filtro_id is None or t.id == turno_filtro_id)
+            if t.ativo and t.id is not None and (filtro is None or t.id in filtro)
         ]
         turnos_ids = {t.id for t in turnos_alvo if t.id is not None}
+        if ocupados and filtro is not None:
+            mantidos = [s for s in ocupados if s.turno_id not in turnos_ids]
+            professores = _sem_horarios_ocupados(professores, turnos, turnos_alvo, mantidos)
         turmas_alvo = [tm for tm in turmas if tm.turno_id in turnos_ids and tm.id is not None]
         turmas_ids = {tm.id for tm in turmas_alvo if tm.id is not None}
-        discs_alvo = [d for d in disciplinas if d.turma_id in turmas_ids and d.id is not None and d.aulas_semanais > 0]
+        discs_alvo = [d for d in disciplinas if d.turma_id in turmas_ids and d.id is not None and d.aulas_programadas > 0]
 
         # 1. Pré-validação estrutural global
         sugestoes_pre, bloqueio_critico = pre_validar_dados(
@@ -226,14 +353,21 @@ class GeradorHorario:
             adj[t1_id].add(t2_id)
             adj[t2_id].add(t1_id)
 
+        # Turma com contraturno: os dois turnos precisam ser resolvidos juntos.
+        for tm in turmas:
+            ids = [i for i in tm.turnos_ids() if i in t_map]
+            if len(ids) == 2:
+                adj[ids[0]].add(ids[1])
+                adj[ids[1]].add(ids[0])
+
         # 2. Acoplamento por professor com limite rigoroso de dias/turnos atuando em múltiplos turnos!
         turnos_por_prof: dict[int, set[int]] = defaultdict(set)
         for d in disciplinas:
             if d.professor_id is None or d.professor_id not in profs_map:
                 continue
             tm = turmas_map.get(d.turma_id)
-            if tm and tm.turno_id in t_map:
-                turnos_por_prof[d.professor_id].add(tm.turno_id)
+            if tm:
+                turnos_por_prof[d.professor_id].update(i for i in tm.turnos_ids() if i in t_map)
 
         for p_id, tids in turnos_por_prof.items():
             prof = profs_map[p_id]
@@ -270,43 +404,57 @@ class GeradorHorario:
         discs_comp: list[TurmaDisciplina],
         slots_fixos: list[HorarioSlot],
         tempo_limite: float,
+        exigir_geminadas: bool = True,  # só vale para os professores prioritários
     ) -> tuple[bool, list[HorarioSlot], list[dict], list[SugestaoConflito], str]:
         turnos_map = {t.id: t for t in turnos_comp if t.id is not None}
         profs_map = {p.id: p for p in professores if p.id is not None}
         turmas_map = {tm.id: tm for tm in turmas_comp if tm.id is not None}
 
         model = cp_model.CpModel()
-        x: dict[tuple[int, int, int], cp_model.IntVar] = {}
+        x: dict[tuple[int, int, int, int], cp_model.IntVar] = {}
         disc_vars: dict[int, list[cp_model.IntVar]] = defaultdict(list)
         disc_day_vars: dict[tuple[int, int], list[cp_model.IntVar]] = defaultdict(list)
         turma_slot_vars: dict[tuple[int, int, int, int], list[cp_model.IntVar]] = defaultdict(list)
         prof_slot_vars: dict[tuple[int, int, int, int], list[cp_model.IntVar]] = defaultdict(list)
+        contra_terms = []
 
         for d in discs_comp:
             turma = turmas_map[d.turma_id]
-            turno = turnos_map[turma.turno_id]
             prof = profs_map[d.professor_id]  # type: ignore[index]
-            slots_disp = prof.slots_disponiveis_no_turno(turno)
-            # Restrição Rígida de Horários Específicos Obrigatórios da Disciplina!
-            if d.tem_horarios_especificos:
-                slots_disp = slots_disp & d.slots_especificos_validos(turno)
+            for turno in turnos_da_turma(turma, d, turnos_map):
+                slots_disp = prof.slots_disponiveis_no_turno(turno)
+                # Restrição Rígida de Horários Específicos Obrigatórios da Disciplina!
+                if d.tem_horarios_especificos:
+                    slots_disp = slots_disp & d.slots_especificos_validos(turno)
 
-            for dia, aula in sorted(slots_disp):
-                v = model.NewBoolVar(f"x_{d.id}_{dia}_{aula}")
-                x[(d.id, dia, aula)] = v  # type: ignore[index]
-                disc_vars[d.id].append(v)  # type: ignore[index]
-                disc_day_vars[(d.id, dia)].append(v)  # type: ignore[index]
-                turma_slot_vars[(turno.id, turma.id, dia, aula)].append(v)  # type: ignore[index]
-                prof_slot_vars[(turno.id, prof.id, dia, aula)].append(v)  # type: ignore[index]
+                for dia, aula in sorted(slots_disp):
+                    v = model.NewBoolVar(f"x_{d.id}_{turno.id}_{dia}_{aula}")
+                    x[(d.id, turno.id, dia, aula)] = v  # type: ignore[index]
+                    disc_vars[d.id].append(v)  # type: ignore[index]
+                    disc_day_vars[(d.id, dia)].append(v)  # type: ignore[index]
+                    turma_slot_vars[(turno.id, turma.id, dia, aula)].append(v)  # type: ignore[index]
+                    prof_slot_vars[(turno.id, prof.id, dia, aula)].append(v)  # type: ignore[index]
+                    if turno.id != turma.turno_id:
+                        # Contraturno só recebe o que não cabe no turno, a partir do 1º horário.
+                        contra_terms.append(-(3000 + 20 * aula) * v)
 
         # Restrição Rígida 1: Carga semanal exata de cada disciplina
         for d in discs_comp:
-            model.Add(sum(disc_vars.get(d.id, [])) == d.aulas_semanais)  # type: ignore[arg-type]
+            model.Add(sum(disc_vars.get(d.id, [])) == d.aulas_programadas)  # type: ignore[arg-type]
 
         # Restrição Rígida 2: ZERO choque de turma
         for vars_slot in turma_slot_vars.values():
             if len(vars_slot) > 1:
                 model.Add(sum(vars_slot) <= 1)
+
+        # Turma com contraturno: nunca em dois lugares ao mesmo tempo.
+        for t1_id, a1, t2_id, a2 in pares_conflito_entre_turnos(turnos_comp):
+            for tm in turmas_comp:
+                for dia in set(turnos_map[t1_id].dias_semana) & set(turnos_map[t2_id].dias_semana):
+                    v1 = turma_slot_vars.get((t1_id, tm.id, dia, a1), [])
+                    v2 = turma_slot_vars.get((t2_id, tm.id, dia, a2), [])
+                    if v1 and v2:
+                        model.Add(sum(v1) + sum(v2) <= 1)
 
         # Restrição Rígida 3: ZERO choque de professor no mesmo turno
         for vars_slot in prof_slot_vars.values():
@@ -335,52 +483,58 @@ class GeradorHorario:
 
         # Restrição Rígida 6: Aulas fixadas manualmente
         for sf in slots_fixos:
-            if sf.fixo and (sf.disciplina_id, sf.dia, sf.aula) in x:
-                model.Add(x[(sf.disciplina_id, sf.dia, sf.aula)] == 1)
+            chave_fixa = (sf.disciplina_id, sf.turno_id, sf.dia, sf.aula)
+            if sf.fixo and chave_fixa in x:
+                model.Add(x[chave_fixa] == 1)
 
         # ------------------------------------------------------------------
         # FUNÇÃO OBJETIVO MULTI-CRITÉRIO
         # ------------------------------------------------------------------
-        obj_terms = []
+        obj_terms = list(contra_terms)
 
         for d in discs_comp:
             turma = turmas_map[d.turma_id]
-            turno = turnos_map[turma.turno_id]
             prof = profs_map[d.professor_id]  # type: ignore[index]
             peso_rank = prof.peso_ranking
-            prefs_set = prof.slots_preferenciais_no_turno(turno)
             limite_dia = max(2, d.max_aulas_dia)
+            turnos_d = turnos_da_turma(turma, d, turnos_map)
+            pares_por_dia: dict[int, list[cp_model.IntVar]] = defaultdict(list)
 
-            if prefs_set:
-                bonus_pref = 120 + 6 * peso_rank
-                for dia, aula in prefs_set:
-                    v_pref = x.get((d.id, dia, aula))  # type: ignore[arg-type]
-                    if v_pref is not None:
-                        obj_terms.append(bonus_pref * v_pref)
+            for turno in turnos_d:
+                prefs_set = prof.slots_preferenciais_no_turno(turno)
+                if prefs_set:
+                    bonus_pref = 120 + 6 * peso_rank
+                    if eh_prioritario(prof):
+                        bonus_pref += BONUS_PREFERIDO
+                    for dia, aula in prefs_set:
+                        v_pref = x.get((d.id, turno.id, dia, aula))  # type: ignore[arg-type]
+                        if v_pref is not None:
+                            obj_terms.append(bonus_pref * v_pref)
 
-            for dia in turno.dias_semana:
-                vars_dia = disc_day_vars.get((d.id, dia), [])  # type: ignore[arg-type]
-                if not vars_dia:
-                    continue
-
-                max_a = turno.aulas_no_dia(dia)
-                pares_dia_vars: list[cp_model.IntVar] = []
-
-                for a in range(1, max_a):
-                    v1 = x.get((d.id, dia, a))  # type: ignore[arg-type]
-                    v2 = x.get((d.id, dia, a + 1))  # type: ignore[arg-type]
-                    if v1 is not None and v2 is not None:
-                        pv = model.NewBoolVar(f"pair_{d.id}_{dia}_{a}")
+                for dia in turno.dias_semana:
+                    for a in range(1, turno.aulas_no_dia(dia)):
+                        v1 = x.get((d.id, turno.id, dia, a))  # type: ignore[arg-type]
+                        v2 = x.get((d.id, turno.id, dia, a + 1))  # type: ignore[arg-type]
+                        if v1 is None or v2 is None:
+                            continue
+                        pv = model.NewBoolVar(f"pair_{d.id}_{turno.id}_{dia}_{a}")
                         model.Add(pv <= v1)
                         model.Add(pv <= v2)
                         model.Add(pv >= v1 + v2 - 1)
-                        pares_dia_vars.append(pv)
+                        pares_por_dia[dia].append(pv)
 
-                        if d.priorizar_geminacao and d.aulas_semanais >= 2:
+                        if d.priorizar_geminacao and d.aulas_programadas >= 2:
                             cruza_intervalo = turno.intervalo_apos_aula > 0 and a == turno.intervalo_apos_aula
                             peso_par = (340 if cruza_intervalo else 420) + (peso_rank // 2)
                             obj_terms.append(peso_par * pv)
+                        if eh_prioritario(prof):
+                            obj_terms.append(PESO_GEMINADA * pv)
 
+            if exigir_geminadas and eh_prioritario(prof) and d.aulas_programadas >= 2:
+                model.Add(sum(pv for pares in pares_por_dia.values() for pv in pares) >= d.aulas_programadas // 2)
+
+            for dia in sorted({dia for turno in turnos_d for dia in turno.dias_semana}):
+                vars_dia = disc_day_vars.get((d.id, dia), [])  # type: ignore[arg-type]
                 if len(vars_dia) > limite_dia:
                     exc = model.NewIntVar(0, len(vars_dia), f"exc_{d.id}_{dia}")
                     model.Add(exc >= sum(vars_dia) - limite_dia)
@@ -388,7 +542,7 @@ class GeradorHorario:
 
                 if len(vars_dia) >= 2:
                     split = model.NewIntVar(0, len(vars_dia), f"split_{d.id}_{dia}")
-                    model.Add(split >= sum(vars_dia) - sum(pares_dia_vars) - 1)
+                    model.Add(split >= sum(vars_dia) - sum(pares_por_dia[dia]) - 1)
                     obj_terms.append(-260 * split)
 
         # Minimização de janelas e compactação dos professores (ponderado pelo Ranking!)
@@ -454,10 +608,52 @@ class GeradorHorario:
                                 model.Add(gap >= has_before[a] + has_after[a] - 1)
                             obj_terms.append(-penalidade_janela * gap)
 
+        # Juntar as aulas de cada professor em menos dias, sem dia vazio no meio da semana.
+        # Os pesos ficam abaixo do de uma aula geminada, que continua tendo prioridade.
+        for p_id in profs_usados_ids:
+            peso_rank = profs_map[p_id].peso_ranking
+            aulas_por_dia: dict[int, list] = defaultdict(list)
+            for (_, pid, dia, _aula), vlist in prof_slot_vars.items():
+                if pid == p_id:
+                    aulas_por_dia[dia].extend(vlist)
+            dias = sorted(aulas_por_dia)
+            vem: list[cp_model.IntVar] = []
+            for dia in dias:
+                v = model.NewBoolVar(f"vem_{p_id}_{dia}")
+                model.AddMaxEquality(v, aulas_por_dia[dia])
+                vem.append(v)
+                obj_terms.append(-(200 + peso_rank // 3) * v)
+            for i in range(1, len(dias) - 1):
+                antes = model.NewBoolVar(f"antes_{p_id}_{i}")
+                depois = model.NewBoolVar(f"depois_{p_id}_{i}")
+                model.AddMaxEquality(antes, vem[:i])
+                model.AddMaxEquality(depois, vem[i + 1 :])
+                vazio = model.NewBoolVar(f"vazio_{p_id}_{i}")
+                model.Add(vazio >= antes + depois - vem[i] - 1)
+                obj_terms.append(-60 * vazio)
+
+        # Professor prioritário: o dia começa no 1º horário e segue sem janelas.
+        for p_id in profs_usados_ids:
+            if not eh_prioritario(profs_map[p_id]):
+                continue
+            for t_id, turno in turnos_map.items():
+                for dia in turno.dias_semana:
+                    depois: list[cp_model.IntVar] = []  # aulas dele deste horário em diante
+                    for a in range(turno.aulas_no_dia(dia), 0, -1):
+                        aqui = prof_slot_vars.get((t_id, p_id, dia, a), [])
+                        depois.extend(aqui)
+                        if not depois:
+                            continue
+                        vago = model.NewBoolVar(f"vago_{p_id}_{t_id}_{dia}_{a}")
+                        model.AddMaxEquality(vago, depois)
+                        falta = model.NewBoolVar(f"falta_{p_id}_{t_id}_{dia}_{a}")
+                        model.Add(falta >= vago - sum(aqui))
+                        obj_terms.append(-PESO_VAGO_ANTES * falta)
+
         # Evitar buracos internos na grade das turmas com carga menor que a capacidade do turno
         for tm in turmas_comp:
             turno = turnos_map[tm.turno_id]
-            total_tm = sum(d.aulas_semanais for d in discs_comp if d.turma_id == tm.id)
+            total_tm = sum(d.aulas_programadas for d in discs_comp if d.turma_id == tm.id)
             if total_tm >= turno.total_aulas_semana():
                 continue
             for dia in turno.dias_semana:
@@ -506,25 +702,30 @@ class GeradorHorario:
         status = solver.Solve(model)
 
         if status in (cp_model.OPTIMAL, cp_model.FEASIBLE):
-            fixos_set = {(sf.disciplina_id, sf.dia, sf.aula) for sf in slots_fixos if sf.fixo}
+            fixos_set = {(sf.disciplina_id, sf.turno_id, sf.dia, sf.aula) for sf in slots_fixos if sf.fixo}
             slots_gerados: list[HorarioSlot] = []
             for d in discs_comp:
-                turma = turmas_map[d.turma_id]
-                for (d_id, dia, aula), var in x.items():
+                for (d_id, turno_id, dia, aula), var in x.items():
                     if d_id == d.id and solver.Value(var) == 1:
                         slots_gerados.append(
                             HorarioSlot(
-                                turno_id=turma.turno_id,
+                                turno_id=turno_id,
                                 turma_id=d.turma_id,
                                 disciplina_id=d.id,  # type: ignore[arg-type]
                                 professor_id=d.professor_id,  # type: ignore[arg-type]
                                 dia=dia,
                                 aula=aula,
-                                fixo=(d.id, dia, aula) in fixos_set,
+                                fixo=(d.id, turno_id, dia, aula) in fixos_set,
                             )
                         )
             st_lbl = "OTIMO" if status == cp_model.OPTIMAL else "VIAVEL"
             return True, slots_gerados, [], [], st_lbl
+
+        if exigir_geminadas and any(eh_prioritario(profs_map[d.professor_id]) for d in discs_comp):  # type: ignore[index]
+            # Se a exigência impede fechar o horário, tenta de novo deixando a geminação só como preferência.
+            return self._resolver_componente(
+                turnos_comp, professores, turmas_comp, discs_comp, slots_fixos, tempo_limite, exigir_geminadas=False
+            )
 
         slots_parciais, nao_alocadas, sugestoes_diag = diagnosticar_inviabilidade_e_sugerir(
             turnos=turnos_comp,

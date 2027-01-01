@@ -78,7 +78,7 @@ class HorariosEspecificosDialog(QDialog):
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
-        scroll.setStyleSheet("QScrollArea { border: 1px solid #E2E8F0; border-radius: 8px; background: #FFFFFF; }")
+        scroll.setStyleSheet("QScrollArea { border: 1px solid #E4E0D6; border-radius: 8px; background: #FFFFFF; }")
 
         host = QWidget()
         grid = QGridLayout(host)
@@ -97,8 +97,8 @@ class HorariosEspecificosDialog(QDialog):
             btn_d = QPushButton(DIA_CURTO[dia])
             btn_d.setToolTip(f"Alternar toda {DIA_NOME[dia]}")
             btn_d.setStyleSheet(
-                "QPushButton { background: #E2E8F0; color: #1E293B; border: none; padding: 6px; font-weight: 700; }"
-                "QPushButton:hover { background: #CBD5E1; }"
+                "QPushButton { background: #E4E0D6; color: #1E293B; border: none; padding: 6px; font-weight: 700; }"
+                "QPushButton:hover { background: #D6D1C4; }"
             )
             btn_d.clicked.connect(lambda _=False, d=dia: self._toggle_day(d))
             grid.addWidget(btn_d, 0, col)
@@ -109,8 +109,8 @@ class HorariosEspecificosDialog(QDialog):
             btn_a = QPushButton(txt)
             btn_a.setToolTip(f"Alternar a {aula}ª aula em todos os dias")
             btn_a.setStyleSheet(
-                "QPushButton { background: #F1F5F9; color: #334155; border: 1px solid #E2E8F0; padding: 5px 8px; font-weight: 600; }"
-                "QPushButton:hover { background: #E2E8F0; }"
+                "QPushButton { background: #F1EEE6; color: #334155; border: 1px solid #E4E0D6; padding: 5px 8px; font-weight: 600; }"
+                "QPushButton:hover { background: #E4E0D6; }"
             )
             btn_a.clicked.connect(lambda _=False, a=aula: self._toggle_aula(a))
             grid.addWidget(btn_a, aula, 0)
@@ -119,7 +119,7 @@ class HorariosEspecificosDialog(QDialog):
                 if aula > self.turno.aulas_no_dia(dia):
                     lbl_na = QLabel("—")
                     lbl_na.setAlignment(Qt.AlignmentFlag.AlignCenter)
-                    lbl_na.setStyleSheet("color: #CBD5E1;")
+                    lbl_na.setStyleSheet("color: #D6D1C4;")
                     grid.addWidget(lbl_na, aula, col)
                     continue
 
@@ -147,16 +147,16 @@ class HorariosEspecificosDialog(QDialog):
         if ativo:
             btn.setText("Obrigatório")
             btn.setStyleSheet(
-                "QPushButton { background-color: #2563EB; color: #FFFFFF; border: 1.5px solid #1D4ED8; "
+                "QPushButton { background-color: #1F6F6A; color: #FFFFFF; border: 1.5px solid #185A56; "
                 "border-radius: 5px; font-weight: 700; font-size: 8.5pt; padding: 4px; }"
-                "QPushButton:hover { background-color: #1D4ED8; }"
+                "QPushButton:hover { background-color: #185A56; }"
             )
         else:
             btn.setText("—")
             btn.setStyleSheet(
-                "QPushButton { background-color: #F8FAFC; color: #94A3B8; border: 1px solid #E2E8F0; "
+                "QPushButton { background-color: #FAF9F6; color: #94A3B8; border: 1px solid #E4E0D6; "
                 "border-radius: 5px; font-weight: 600; font-size: 8.5pt; padding: 4px; }"
-                "QPushButton:hover { background-color: #E2E8F0; color: #334155; }"
+                "QPushButton:hover { background-color: #E4E0D6; color: #334155; }"
             )
 
     def _toggle_slot(self, dia: int, aula: int, btn: QPushButton) -> None:

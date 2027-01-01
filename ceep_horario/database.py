@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import json
+from dataclasses import asdict
+from datetime import datetime
 import os
+import sys
 from pathlib import Path
 import sqlite3
 
 from ceep_horario.constants import PALETA_CORES, TURNOS_PADRAO, gerar_horarios_turno
+from ceep_horario.matrizes import Matriz
 from ceep_horario.models import (
     RANKING_PADRAO,
     Escola,
@@ -29,6 +33,13 @@ def default_db_path() -> Path:
         base = Path.home() / ".ceep_horario"
     base.mkdir(parents=True, exist_ok=True)
     return base / "ceep_horario.db"
+
+
+def pasta_do_programa() -> Path:
+    """Pasta onde o programa está instalado (ou onde fica o executável)."""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parents[1]
 
 
 class Database:
@@ -92,7 +103,8 @@ class Database:
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     nome TEXT NOT NULL,
                     turno_id INTEGER NOT NULL REFERENCES turnos(id) ON DELETE CASCADE,
-                    ordem INTEGER NOT NULL DEFAULT 0
+                    ordem INTEGER NOT NULL DEFAULT 0,
+                    contraturno_id INTEGER DEFAULT NULL
                 );
 
                 CREATE TABLE IF NOT EXISTS turma_disciplinas (
@@ -106,7 +118,8 @@ class Database:
                     cor TEXT NOT NULL DEFAULT '',
                     tem_horarios_especificos INTEGER NOT NULL DEFAULT 0,
                     horarios_especificos_json TEXT NOT NULL DEFAULT '{}',
-                    eh_aula_extra INTEGER NOT NULL DEFAULT 0
+                    eh_aula_extra INTEGER NOT NULL DEFAULT 0,
+                    aulas_fora INTEGER NOT NULL DEFAULT 0
                 );
 
                 CREATE TABLE IF NOT EXISTS horario_gerado (
@@ -114,12 +127,16 @@ class Database:
                     turno_id INTEGER NOT NULL REFERENCES turnos(id) ON DELETE CASCADE,
                     turma_id INTEGER NOT NULL REFERENCES turmas(id) ON DELETE CASCADE,
                     disciplina_id INTEGER NOT NULL REFERENCES turma_disciplinas(id) ON DELETE CASCADE,
-                    professor_id INTEGER NOT NULL REFERENCES professores(id) ON DELETE CASCADE,
+                    professor_id INTEGER REFERENCES professores(id) ON DELETE SET NULL,
                     dia INTEGER NOT NULL,
                     aula INTEGER NOT NULL,
                     fixo INTEGER NOT NULL DEFAULT 0,
-                    UNIQUE(turno_id, turma_id, dia, aula),
-                    UNIQUE(turno_id, professor_id, dia, aula)
+                    UNIQUE(turno_id, turma_id, dia, aula)
+                );
+
+                CREATE TABLE IF NOT EXISTS matrizes (
+                    nome TEXT PRIMARY KEY,
+                    dados_json TEXT NOT NULL
                 );
 
                 CREATE TABLE IF NOT EXISTS app_config (
@@ -150,6 +167,10 @@ class Database:
                     "ALTER TABLE professores ADD COLUMN turnos_atuacao_permitidos_json TEXT NOT NULL DEFAULT '[]';"
                 )
 
+            turma_cols = {r["name"] for r in conn.execute("PRAGMA table_info(turmas)").fetchall()}
+            if "contraturno_id" not in turma_cols:
+                conn.execute("ALTER TABLE turmas ADD COLUMN contraturno_id INTEGER DEFAULT NULL;")
+
             disc_cols = {r["name"] for r in conn.execute("PRAGMA table_info(turma_disciplinas)").fetchall()}
             if "tem_horarios_especificos" not in disc_cols:
                 conn.execute(
@@ -161,6 +182,54 @@ class Database:
                 )
             if "eh_aula_extra" not in disc_cols:
                 conn.execute("ALTER TABLE turma_disciplinas ADD COLUMN eh_aula_extra INTEGER NOT NULL DEFAULT 0;")
+            if "aulas_fora" not in disc_cols:
+                conn.execute("ALTER TABLE turma_disciplinas ADD COLUMN aulas_fora INTEGER NOT NULL DEFAULT 0;")
+
+        self._permitir_choque_de_professor()
+        self._permitir_aula_sem_professor()
+        with self._connect() as conn:
+            # Corrige horários em que o professor foi trocado depois da geração.
+            self._sincronizar_professores_do_horario(conn)
+
+    def _permitir_choque_de_professor(self) -> None:
+        """Bancos antigos recusavam o mesmo professor em duas turmas; o choque agora é mostrado na tela."""
+        with self._connect() as conn:
+            sql = conn.execute("SELECT sql FROM sqlite_master WHERE name = 'horario_gerado'").fetchone()[0]
+            trava = "UNIQUE(turno_id, professor_id, dia, aula)"
+            if trava not in sql:
+                return
+            novo = sql[: sql.index(trava)].rstrip().rstrip(",") + sql[sql.index(trava) + len(trava) :]
+            conn.execute("BEGIN")
+            conn.execute("ALTER TABLE horario_gerado RENAME TO horario_antigo")
+            conn.execute(novo)
+            conn.execute("INSERT INTO horario_gerado SELECT * FROM horario_antigo")
+            conn.execute("DROP TABLE horario_antigo")
+
+    def _permitir_aula_sem_professor(self) -> None:
+        """Bancos antigos exigiam professor em toda aula da grade."""
+        with self._connect() as conn:
+            sql = conn.execute("SELECT sql FROM sqlite_master WHERE name = 'horario_gerado'").fetchone()[0]
+            velho = "professor_id INTEGER NOT NULL REFERENCES professores(id) ON DELETE CASCADE"
+            if velho not in sql:
+                return
+            conn.execute("BEGIN")
+            conn.execute("ALTER TABLE horario_gerado RENAME TO horario_antigo")
+            conn.execute(sql.replace(velho, "professor_id INTEGER REFERENCES professores(id) ON DELETE SET NULL"))
+            conn.execute("INSERT INTO horario_gerado SELECT * FROM horario_antigo")
+            conn.execute("DROP TABLE horario_antigo")
+
+    @staticmethod
+    def _sincronizar_professores_do_horario(conn, disciplina_id: int | None = None) -> None:
+        """O horário segue o professor atual da disciplina, inclusive quando ela fica sem nenhum."""
+        filtro = "" if disciplina_id is None else " AND id = ?"
+        args = () if disciplina_id is None else (disciplina_id,)
+        conn.execute(
+            "UPDATE horario_gerado SET professor_id = "
+            "(SELECT professor_id FROM turma_disciplinas d WHERE d.id = horario_gerado.disciplina_id) "
+            "WHERE disciplina_id IN "
+            f"(SELECT id FROM turma_disciplinas WHERE 1{filtro})",
+            args,
+        )
 
     def _ensure_defaults(self) -> None:
         with self._connect() as conn:
@@ -403,6 +472,7 @@ class Database:
     def delete_turno(self, turno_id: int) -> None:
         with self._connect() as conn:
             conn.execute("DELETE FROM turnos WHERE id = ?", (turno_id,))
+            conn.execute("UPDATE turmas SET contraturno_id = NULL WHERE contraturno_id = ?", (turno_id,))
             profs = conn.execute(
                 "SELECT id, turnos_trabalho_json, disponibilidade_json, preferencias_json, turnos_atuacao_permitidos_json FROM professores"
             ).fetchall()
@@ -584,7 +654,6 @@ class Database:
 
     def delete_professor(self, prof_id: int) -> None:
         with self._connect() as conn:
-            conn.execute("DELETE FROM horario_gerado WHERE professor_id = ?", (prof_id,))
             conn.execute("DELETE FROM professores WHERE id = ?", (prof_id,))
 
     def aulas_atribuidas_por_professor(self, excluir_disc_id: int | None = None) -> dict[int, int]:
@@ -630,7 +699,10 @@ class Database:
             else:
                 rows = conn.execute("SELECT * FROM turmas ORDER BY turno_id ASC, ordem ASC, LOWER(nome) ASC").fetchall()
             return [
-                Turma(id=int(r["id"]), nome=str(r["nome"]), turno_id=int(r["turno_id"]), ordem=int(r["ordem"]))
+                Turma(
+                    id=int(r["id"]), nome=str(r["nome"]), turno_id=int(r["turno_id"]), ordem=int(r["ordem"]),
+                    contraturno_id=r["contraturno_id"],
+                )
                 for r in rows
             ]
 
@@ -639,13 +711,19 @@ class Database:
             if turma.id is None:
                 max_ord = conn.execute("SELECT COALESCE(MAX(ordem), -1) FROM turmas").fetchone()[0]
                 cur = conn.execute(
-                    "INSERT INTO turmas (nome, turno_id, ordem) VALUES (?, ?, ?)",
-                    (turma.nome.strip(), int(turma.turno_id), max_ord + 1),
+                    "INSERT INTO turmas (nome, turno_id, ordem, contraturno_id) VALUES (?, ?, ?, ?)",
+                    (turma.nome.strip(), int(turma.turno_id), max_ord + 1, turma.contraturno_id),
                 )
                 return int(cur.lastrowid)
             conn.execute(
-                "UPDATE turmas SET nome = ?, turno_id = ?, ordem = ? WHERE id = ?",
-                (turma.nome.strip(), int(turma.turno_id), int(turma.ordem), int(turma.id)),
+                "UPDATE turmas SET nome = ?, turno_id = ?, ordem = ?, contraturno_id = ? WHERE id = ?",
+                (turma.nome.strip(), int(turma.turno_id), int(turma.ordem), turma.contraturno_id, int(turma.id)),
+            )
+            # Aulas em um turno que a turma deixou de usar saem da grade.
+            turnos = turma.turnos_ids()
+            conn.execute(
+                f"DELETE FROM horario_gerado WHERE turma_id = ? AND turno_id NOT IN ({','.join('?' * len(turnos))})",
+                (int(turma.id), *turnos),
             )
             return int(turma.id)
 
@@ -681,9 +759,11 @@ class Database:
                 r["horarios_especificos_json"] if "horarios_especificos_json" in keys else "{}"
             ),
             eh_aula_extra=bool(r["eh_aula_extra"]) if "eh_aula_extra" in keys else False,
+            aulas_fora=int(r["aulas_fora"]) if "aulas_fora" in keys else 0,
         )
 
     def save_disciplina(self, disc: TurmaDisciplina) -> int:
+        fora = max(0, min(int(disc.aulas_fora), int(disc.aulas_semanais)))
         hor_str = self._serialize_day_slots(disc.horarios_especificos)
         with self._connect() as conn:
             if disc.id is None:
@@ -691,8 +771,8 @@ class Database:
                     """
                     INSERT INTO turma_disciplinas
                     (turma_id, nome, aulas_semanais, professor_id, priorizar_geminacao, max_aulas_dia, cor,
-                     tem_horarios_especificos, horarios_especificos_json, eh_aula_extra)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     tem_horarios_especificos, horarios_especificos_json, eh_aula_extra, aulas_fora)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         int(disc.turma_id),
@@ -705,6 +785,7 @@ class Database:
                         1 if disc.tem_horarios_especificos else 0,
                         hor_str,
                         1 if disc.eh_aula_extra else 0,
+                        fora,
                     ),
                 )
                 return int(cur.lastrowid)
@@ -720,7 +801,8 @@ class Database:
                     cor = ?,
                     tem_horarios_especificos = ?,
                     horarios_especificos_json = ?,
-                    eh_aula_extra = ?
+                    eh_aula_extra = ?,
+                    aulas_fora = ?
                 WHERE id = ?
                 """,
                 (
@@ -734,9 +816,18 @@ class Database:
                     1 if disc.tem_horarios_especificos else 0,
                     hor_str,
                     1 if disc.eh_aula_extra else 0,
+                    fora,
                     int(disc.id),
                 ),
             )
+            if fora:
+                # Tira da grade já montada as aulas que passaram a ficar de fora (as fixadas por último).
+                conn.execute(
+                    "DELETE FROM horario_gerado WHERE id IN (SELECT id FROM horario_gerado WHERE disciplina_id = ? "
+                    "ORDER BY fixo DESC, dia, aula LIMIT -1 OFFSET ?)",
+                    (int(disc.id), int(disc.aulas_semanais) - fora),
+                )
+            self._sincronizar_professores_do_horario(conn, int(disc.id))
             return int(disc.id)
 
     def delete_disciplina(self, disc_id: int) -> None:
@@ -762,7 +853,7 @@ class Database:
                     turno_id=int(r["turno_id"]),
                     turma_id=int(r["turma_id"]),
                     disciplina_id=int(r["disciplina_id"]),
-                    professor_id=int(r["professor_id"]),
+                    professor_id=int(r["professor_id"]) if r["professor_id"] is not None else None,
                     dia=int(r["dia"]),
                     aula=int(r["aula"]),
                     fixo=bool(r["fixo"]),
@@ -805,6 +896,40 @@ class Database:
             )
 
     # ------------------------------------------------------------------
+    # MATRIZES CURRICULARES (ficam guardadas mesmo ao criar um novo projeto)
+    # ------------------------------------------------------------------
+    def excluir_matriz(self, nome: str) -> None:
+        with self._connect() as conn:
+            conn.execute("DELETE FROM matrizes WHERE nome = ?", (nome,))
+
+    def cortar_aulas_excedentes(self, disc_id: int, limite: int) -> None:
+        """Tira da grade as aulas além do limite, deixando as fixadas por último."""
+        with self._connect() as conn:
+            conn.execute(
+                "DELETE FROM horario_gerado WHERE id IN (SELECT id FROM horario_gerado WHERE disciplina_id = ? "
+                "ORDER BY fixo DESC, dia, aula LIMIT -1 OFFSET ?)",
+                (int(disc_id), int(limite)),
+            )
+
+    def salvar_matriz(self, matriz: Matriz) -> None:
+        """Grava a matriz; enviar de novo o mesmo curso substitui a anterior."""
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO matrizes (nome, dados_json) VALUES (?, ?)",
+                (matriz.nome, json.dumps(asdict(matriz), ensure_ascii=False)),
+            )
+
+    def list_matrizes(self) -> list[Matriz]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT dados_json FROM matrizes ORDER BY LOWER(nome)").fetchall()
+        matrizes = []
+        for row in rows:
+            dados = json.loads(row["dados_json"])
+            dados["componentes"] = [(nome, list(aulas)) for nome, aulas in dados["componentes"]]
+            matrizes.append(Matriz(**dados))
+        return matrizes
+
+    # ------------------------------------------------------------------
     # BACKUP / RESTAURAÇÃO JSON E NOVO PROJETO / DADOS EXEMPLO
     # ------------------------------------------------------------------
     def reset_project(self) -> None:
@@ -820,6 +945,35 @@ class Database:
                 """
             )
         self._ensure_defaults()
+
+    @property
+    def pasta_copias(self) -> Path:
+        # Só o banco real do usuário grava na pasta do programa; bancos de teste ficam isolados.
+        if self.db_path == default_db_path():
+            return pasta_do_programa() / "Copias de Seguranca"
+        return self.db_path.parent / "copias"
+
+    def listar_copias(self) -> list[Path]:
+        """Cópias disponíveis, da mais nova para a mais antiga (inclui as dos locais antigos)."""
+        antigas = self.db_path.parent
+        arquivos = [
+            *self.pasta_copias.glob("*.json"),
+            *(antigas / "copias").glob("*.json"),
+            *antigas.glob("antes_de_*.json"),
+        ]
+        return sorted(set(arquivos), key=lambda p: p.stat().st_mtime, reverse=True)
+
+    def salvar_copia_seguranca(self, motivo: str) -> Path | None:
+        """Guarda os dados atuais antes de uma ação que os apaga ou refaz.
+
+        Retorna None quando ainda não há nada cadastrado para perder.
+        """
+        if not (self.list_professores() or self.list_turmas()):
+            return None
+        self.pasta_copias.mkdir(parents=True, exist_ok=True)
+        destino = self.pasta_copias / f"{motivo}_{datetime.now():%Y-%m-%d_%H-%M-%S-%f}.json"
+        self.export_backup_json(destino)
+        return destino
 
     def export_backup_json(self, path: str | Path) -> None:
         escola = self.get_escola()
@@ -865,7 +1019,8 @@ class Database:
                 for p in self.list_professores()
             ],
             "turmas": [
-                {"id": tm.id, "nome": tm.nome, "turno_id": tm.turno_id, "ordem": tm.ordem}
+                {"id": tm.id, "nome": tm.nome, "turno_id": tm.turno_id, "ordem": tm.ordem,
+                 "contraturno_id": tm.contraturno_id}
                 for tm in self.list_turmas()
             ],
             "turma_disciplinas": [
@@ -881,9 +1036,11 @@ class Database:
                     "tem_horarios_especificos": d.tem_horarios_especificos,
                     "horarios_especificos": d.horarios_especificos,
                     "eh_aula_extra": d.eh_aula_extra,
+                    "aulas_fora": d.aulas_fora,
                 }
                 for d in self.list_disciplinas()
             ],
+            "matrizes": [asdict(m) for m in self.list_matrizes()],
             "horario_gerado": [
                 {
                     "turno_id": s.turno_id,
@@ -900,18 +1057,31 @@ class Database:
         Path(path).write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
     def import_backup_json(self, path: str | Path) -> None:
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        try:
+            data = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+        except ValueError as exc:
+            raise ValueError("O arquivo está danificado ou não foi gerado pelo CEEP Horário.") from exc
+        listas = ("turnos", "professores", "turmas", "turma_disciplinas", "horario_gerado")
+        if (
+            not isinstance(data, dict)
+            or not isinstance(data.get("escola"), dict)
+            or not all(isinstance(data.get(k), list) for k in listas)
+            or not data["turnos"]
+        ):
+            raise ValueError("O arquivo não contém os dados completos do CEEP Horário.")
+
+        # Tudo numa única transação: se algo falhar, os dados atuais são mantidos.
+        # (executescript não serve aqui, pois confirma as exclusões imediatamente.)
         with self._connect() as conn:
-            conn.executescript(
-                """
-                DELETE FROM horario_gerado;
-                DELETE FROM turma_disciplinas;
-                DELETE FROM turmas;
-                DELETE FROM professores;
-                DELETE FROM turnos;
-                DELETE FROM escola;
-                """
-            )
+            for tabela in ("horario_gerado", "turma_disciplinas", "turmas", "professores", "turnos", "escola"):
+                conn.execute(f"DELETE FROM {tabela}")
+            # Arquivos antigos não têm matrizes: nesse caso as atuais são mantidas.
+            for m in data.get("matrizes", []):
+                matriz = Matriz(**m)
+                conn.execute(
+                    "INSERT OR REPLACE INTO matrizes (nome, dados_json) VALUES (?, ?)",
+                    (matriz.nome, json.dumps(asdict(matriz), ensure_ascii=False)),
+                )
             esc = data.get("escola", {})
             conn.execute(
                 "INSERT INTO escola (id, nome, ano_letivo, cidade, nivel_ensino) VALUES (1, ?, ?, ?, ?)",
@@ -980,8 +1150,8 @@ class Database:
                 )
             for tm in data.get("turmas", []):
                 conn.execute(
-                    "INSERT INTO turmas (id, nome, turno_id, ordem) VALUES (?, ?, ?, ?)",
-                    (tm["id"], tm["nome"], tm["turno_id"], int(tm.get("ordem", 0))),
+                    "INSERT INTO turmas (id, nome, turno_id, ordem, contraturno_id) VALUES (?, ?, ?, ?, ?)",
+                    (tm["id"], tm["nome"], tm["turno_id"], int(tm.get("ordem", 0)), tm.get("contraturno_id")),
                 )
             for d in data.get("turma_disciplinas", []):
                 hor_raw = d.get("horarios_especificos", {})
@@ -990,8 +1160,8 @@ class Database:
                     """
                     INSERT INTO turma_disciplinas
                     (id, turma_id, nome, aulas_semanais, professor_id, priorizar_geminacao, max_aulas_dia, cor,
-                     tem_horarios_especificos, horarios_especificos_json, eh_aula_extra)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     tem_horarios_especificos, horarios_especificos_json, eh_aula_extra, aulas_fora)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         d["id"],
@@ -1005,6 +1175,7 @@ class Database:
                         1 if d.get("tem_horarios_especificos", False) else 0,
                         json.dumps(hor_clean),
                         1 if d.get("eh_aula_extra", False) else 0,
+                        int(d.get("aulas_fora", 0)),
                     ),
                 )
             for s in data.get("horario_gerado", []):

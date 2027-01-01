@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import colorsys
+
 DIAS_SEMANA: list[tuple[int, str, str]] = [
     (0, "Segunda-feira", "Seg"),
     (1, "Terça-feira", "Ter"),
@@ -91,6 +93,22 @@ PALETA_CORES: list[str] = [
     "#0284C7",  # Azul Celeste
     "#65A30D",  # Lima
 ]
+
+def proxima_cor(usadas: list[str]) -> str:
+    """Primeira cor ainda não usada por outro professor."""
+    ocupadas = {c.upper() for c in usadas}
+    for cor in PALETA_CORES:
+        if cor.upper() not in ocupadas:
+            return cor
+    # Paleta esgotada: gera tons novos, espalhados pelo círculo de cores.
+    i = len(ocupadas)
+    while True:
+        r, g, b = colorsys.hsv_to_rgb((i * 0.618034) % 1.0, 0.75, 0.75)
+        cor = f"#{int(r * 255):02X}{int(g * 255):02X}{int(b * 255):02X}"
+        if cor not in ocupadas:
+            return cor
+        i += 1
+
 
 TURNOS_PADRAO: list[dict] = [
     {

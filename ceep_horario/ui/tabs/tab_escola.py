@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
+import re
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
@@ -28,9 +29,15 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ceep_horario.constants import DIAS_SEMANA, NIVEIS_ENSINO, gerar_horarios_turno
+from ceep_horario.constants import DIAS_SEMANA, NIVEIS_ENSINO, gerar_horarios_turno, parse_horario_minutos
 from ceep_horario.database import Database
 from ceep_horario.models import Escola, Turno
+
+
+def _minutos_entre(aula: dict) -> int | None:
+    inicio = parse_horario_minutos(str(aula.get("inicio", "")))
+    fim = parse_horario_minutos(str(aula.get("fim", "")))
+    return fim - inicio if inicio is not None and fim is not None and fim > inicio else None
 
 
 class TabEscola(QWidget):
@@ -181,10 +188,10 @@ class TabEscola(QWidget):
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
-        scroll.setStyleSheet("QScrollArea { border: 1px solid #E2E8F0; border-radius: 8px; background: #F8FAFC; }")
+        scroll.setStyleSheet("QScrollArea { border: 1px solid #E4E0D6; border-radius: 8px; background: #FAF9F6; }")
 
         right_w = QWidget()
-        right_w.setStyleSheet("background-color: #F8FAFC;")
+        right_w.setStyleSheet("background-color: #FAF9F6;")
         rlay = QVBoxLayout(right_w)
         rlay.setContentsMargins(14, 12, 14, 12)
         rlay.setSpacing(10)
@@ -276,6 +283,8 @@ class TabEscola(QWidget):
         self.ed_hora_inicio = QLineEdit("07:30")
         self.ed_hora_inicio.setMaximumWidth(68)
         self.ed_hora_inicio.textEdited.connect(self._mark_dirty_turno)
+        self.ed_hora_inicio.editingFinished.connect(self._aplicar_inicio)
+        self._inicio_aplicado = "07:30"  # início com que a tabela de horários foi montada
         gen_row.addWidget(self.ed_hora_inicio)
 
         gen_row.addWidget(QLabel("Aula (min):"))
@@ -283,7 +292,7 @@ class TabEscola(QWidget):
         self.sp_duracao_aula.setRange(20, 120)
         self.sp_duracao_aula.setValue(50)
         self.sp_duracao_aula.setMaximumWidth(64)
-        self.sp_duracao_aula.valueChanged.connect(self._mark_dirty_turno)
+        self.sp_duracao_aula.valueChanged.connect(self._on_relogio_mudou)
         gen_row.addWidget(self.sp_duracao_aula)
 
         gen_row.addWidget(QLabel("Interv. após aula:"))
@@ -292,7 +301,7 @@ class TabEscola(QWidget):
         self.sp_interv_apos.setValue(3)
         self.sp_interv_apos.setMaximumWidth(58)
         self.sp_interv_apos.setToolTip("0 = sem intervalo")
-        self.sp_interv_apos.valueChanged.connect(self._mark_dirty_turno)
+        self.sp_interv_apos.valueChanged.connect(self._on_relogio_mudou)
         gen_row.addWidget(self.sp_interv_apos)
 
         gen_row.addWidget(QLabel("Duração (min):"))
@@ -300,7 +309,7 @@ class TabEscola(QWidget):
         self.sp_duracao_interv.setRange(0, 60)
         self.sp_duracao_interv.setValue(20)
         self.sp_duracao_interv.setMaximumWidth(58)
-        self.sp_duracao_interv.valueChanged.connect(self._mark_dirty_turno)
+        self.sp_duracao_interv.valueChanged.connect(self._on_relogio_mudou)
         gen_row.addWidget(self.sp_duracao_interv)
 
         btn_calc_hor = QPushButton("Gerar Relógios")
@@ -460,6 +469,11 @@ class TabEscola(QWidget):
         self.sp_duracao_interv.setValue(turno.duracao_intervalo)
         if turno.horarios:
             self.ed_hora_inicio.setText(str(turno.horarios[0].get("inicio", "07:30")))
+        self._inicio_aplicado = self.ed_hora_inicio.text()
+        # A duração da aula não é gravada à parte: sai da primeira aula da tabela.
+        duracao = _minutos_entre(turno.horarios[0]) if turno.horarios else None
+        if duracao:
+            self.sp_duracao_aula.setValue(duracao)
         self._populate_horarios_table(turno.max_aulas_dia(), turno.horarios)
         self._dirty_turno = False
         self._loading = False
@@ -564,6 +578,26 @@ class TabEscola(QWidget):
         if mark_dirty and not self._loading:
             self._dirty_turno = True
             self._set_dirty_badge()
+
+    def _on_relogio_mudou(self, *_: object) -> None:
+        """Duração da aula ou intervalo mudou: os horários são refeitos na hora."""
+        if not self._loading:
+            self._recalcular_horarios_tabela()
+
+    def _aplicar_inicio(self) -> None:
+        """Aceita 7, 7h, 7:00 ou 07h30 e refaz os horários a partir desse início."""
+        texto = self.ed_hora_inicio.text().strip()
+        if texto == self._inicio_aplicado:
+            return
+        achado = re.fullmatch(r"(\d{1,2})\s*(?:[:hH.,]\s*(\d{2})?)?", texto)
+        hora, minuto = (int(achado[1]), int(achado[2] or 0)) if achado else (99, 0)
+        if hora > 23 or minuto > 59:
+            self.ed_hora_inicio.setText(self._inicio_aplicado)
+            QMessageBox.warning(self, "CEEP Horário", f"'{texto}' não é um horário. Use, por exemplo, 07:00.")
+            return
+        self._inicio_aplicado = f"{hora:02d}:{minuto:02d}"
+        self.ed_hora_inicio.setText(self._inicio_aplicado)
+        self._recalcular_horarios_tabela()
 
     def _update_resumo_turno(self) -> None:
         dias_ativos = [d for d, chk in self._day_checks.items() if chk.isChecked()]
@@ -680,6 +714,7 @@ class TabEscola(QWidget):
         for sp in self._day_aulas_spins.values():
             sp.interpretText()
 
+        self._aplicar_inicio()
         nome = self.ed_turno_nome.text().strip()
         if not nome:
             if show_feedback:

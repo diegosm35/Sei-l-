@@ -6,6 +6,9 @@ from pathlib import Path
 import sqlite3
 
 from ceep_horario.constants import gerar_horarios_turno
+import pytest
+
+from ceep_horario.solver.engine import GeradorHorario
 from ceep_horario.database import Database
 from ceep_horario.models import Escola, Professor, Turma, TurmaDisciplina, Turno
 
@@ -133,3 +136,46 @@ def test_03_sincronizacao_aulas_turno_com_professores(tmp_path: Path) -> None:
     p_after_shrink = db.get_professor(p_id)
     assert p_after_shrink is not None
     assert p_after_shrink.disponibilidade[mat.id][0] == [1, 2, 3, 4]
+
+
+def test_exportar_e_importar_preserva_tudo(tmp_path):
+    import json
+
+    origem = Database(tmp_path / "origem.db")
+    origem.load_sample_ceep_data()
+    res = GeradorHorario(tempo_limite_segundos=12.0).gerar(
+        turnos=origem.list_turnos(only_active=True),
+        professores=origem.list_professores(),
+        turmas=origem.list_turmas(),
+        disciplinas=origem.list_disciplinas(),
+    )
+    origem.replace_horario(res.slots)
+    assert origem.list_horario()
+    destino = Database(tmp_path / "destino.db")
+    origem.export_backup_json(tmp_path / "a.json")
+    destino.import_backup_json(tmp_path / "a.json")
+    destino.export_backup_json(tmp_path / "b.json")
+
+    ler = lambda nome: json.loads((tmp_path / nome).read_text(encoding="utf-8"))
+    assert ler("a.json") == ler("b.json")
+
+
+@pytest.mark.parametrize(
+    "conteudo",
+    [
+        "nao e json",
+        "{}",
+        '{"escola": {}, "turnos": [{}], "professores": [], "turmas": [], '
+        '"turma_disciplinas": [], "horario_gerado": []}',
+    ],
+)
+def test_importar_arquivo_invalido_nao_apaga_dados(tmp_path, conteudo):
+    db = Database(tmp_path / "x.db")
+    db.load_sample_ceep_data()
+    antes = (db.list_turnos(), db.list_professores(), db.list_turmas(), db.list_disciplinas())
+    (tmp_path / "ruim.json").write_text(conteudo, encoding="utf-8")
+
+    with pytest.raises((ValueError, KeyError)):
+        db.import_backup_json(tmp_path / "ruim.json")
+
+    assert (db.list_turnos(), db.list_professores(), db.list_turmas(), db.list_disciplinas()) == antes

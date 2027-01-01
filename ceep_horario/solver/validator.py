@@ -82,16 +82,22 @@ def validar_horario(
                 f"Slot inválido ({DIA_NOME.get(s.dia, s.dia)} {s.aula}ª aula) fora da grade do turno {turno.nome}."
             )
         if prof is None:
-            erros.append(f"Professor ID {s.professor_id} inexistente.")
+            if s.professor_id is not None:
+                erros.append(f"Professor ID {s.professor_id} inexistente.")
         elif not prof.esta_disponivel(s.turno_id, s.dia, s.aula):
             erros.append(
-                f"Indisponibilidade violada: Prof. {prof.nome} em {turno.nome}, "
+                f"Indisponibilidade violada: Prof. {prof.nome_exibicao} em {turno.nome}, "
                 f"{DIA_NOME.get(s.dia, s.dia)} {s.aula}ª aula."
             )
 
+        if turma is not None and s.turno_id not in turma.turnos_ids():
+            erros.append(f"A turma {turma.nome} não tem aulas no turno {turno.nome}.")
+
         # Verifica especificidade de horário obrigatório da disciplina
         if disc is not None and disc.tem_horarios_especificos:
-            permitidos_disc = disc.slots_especificos_validos(turno)
+            # Os horários obrigatórios são marcados sobre o turno principal da turma.
+            no_principal = turma is None or s.turno_id == turma.turno_id
+            permitidos_disc = disc.slots_especificos_validos(turno) if no_principal else set()
             if (s.dia, s.aula) not in permitidos_disc:
                 t_nome = turma.nome if turma else str(s.turma_id)
                 erros.append(
@@ -109,9 +115,14 @@ def validar_horario(
         else:
             ocupacao_turma[chave_turma] = s
 
+        if disc is not None:
+            aulas_por_disc[s.disciplina_id].append(s)
+        if s.professor_id is None:
+            continue  # sem professor não há choque nem limite de docente a conferir
+
         chave_prof = (s.turno_id, s.professor_id, s.dia, s.aula)
         if chave_prof in ocupacao_prof:
-            p_nome = prof.nome if prof else str(s.professor_id)
+            p_nome = prof.nome_exibicao if prof else str(s.professor_id)
             erros.append(
                 f"CHOQUE DE PROFESSOR: Prof. {p_nome} em duas turmas simultâneas em {turno.nome}, "
                 f"{DIA_NOME.get(s.dia, s.dia)} {s.aula}ª aula."
@@ -123,16 +134,13 @@ def validar_horario(
             if outro.turno_id != s.turno_id:
                 outro_turno = turnos_map.get(outro.turno_id)
                 if outro_turno and horarios_se_sobrepoem(turno, s.aula, outro_turno, outro.aula):
-                    p_nome = prof.nome if prof else str(s.professor_id)
+                    p_nome = prof.nome_exibicao if prof else str(s.professor_id)
                     erros.append(
                         f"CHOQUE ENTRE TURNOS: Prof. {p_nome} em horários sobrepostos ({turno.nome} {s.aula}ª e "
                         f"{outro_turno.nome} {outro.aula}ª) em {DIA_NOME.get(s.dia, s.dia)}."
                     )
         slots_prof_por_dia[(s.professor_id, s.dia)].append(s)
         turnos_prof_por_dia[s.professor_id][s.dia].add(s.turno_id)
-
-        if disc is not None:
-            aulas_por_disc[s.disciplina_id].append(s)
 
     # Verifica rigorosamente o Questionário de Limite de Dias e Turnos de Atuação por Professor
     total_turnos_ativos = max(1, len(turnos_map))
@@ -145,7 +153,7 @@ def validar_horario(
             continue
         if len(dias_dict) > len(caps):
             erros.append(
-                f"LIMITE DE DIAS VIOLADO: Prof. {prof.nome} atuou em {len(dias_dict)} dia(s), "
+                f"LIMITE DE DIAS VIOLADO: Prof. {prof.nome_exibicao} atuou em {len(dias_dict)} dia(s), "
                 f"mas o limite rigoroso cadastrado é de no máximo {len(caps)} dia(s)."
             )
         else:
@@ -153,7 +161,7 @@ def validar_horario(
             for idx, qtd_turnos in enumerate(contagens_desc):
                 if qtd_turnos > caps[idx]:
                     erros.append(
-                        f"LIMITE DE TURNOS POR DIA VIOLADO: Prof. {prof.nome} atuou com perfil de turnos "
+                        f"LIMITE DE TURNOS POR DIA VIOLADO: Prof. {prof.nome_exibicao} atuou com perfil de turnos "
                         f"{contagens_desc}, excedendo o limite rigoroso {caps}."
                     )
                     break
@@ -170,9 +178,9 @@ def validar_horario(
         turma = turmas_map.get(d.turma_id)
         if turma is None or turma.turno_id not in turnos_map:
             continue
-        total_esperadas += d.aulas_semanais
-        if d.priorizar_geminacao and d.aulas_semanais >= 2:
-            pares_desejados_turma[d.turma_id] += d.aulas_semanais // 2
+        total_esperadas += d.aulas_programadas
+        if d.priorizar_geminacao and d.aulas_programadas >= 2:
+            pares_desejados_turma[d.turma_id] += d.aulas_programadas // 2
 
         alocados = aulas_por_disc.get(d.id, [])
         por_dia: dict[int, list[int]] = defaultdict(list)
@@ -191,8 +199,8 @@ def validar_horario(
                     idx += 2
                 else:
                     idx += 1
-        if d.priorizar_geminacao and d.aulas_semanais >= 2:
-            pares_alcancados += min(pares_disc, d.aulas_semanais // 2)
+        if d.priorizar_geminacao and d.aulas_programadas >= 2:
+            pares_alcancados += min(pares_disc, d.aulas_programadas // 2)
 
     pares_possiveis = 0
     for tm_id, desejados in pares_desejados_turma.items():
@@ -205,7 +213,8 @@ def validar_horario(
     janelas = 0
     prof_turno_dia: dict[tuple[int, int, int], list[int]] = defaultdict(list)
     for s in slots:
-        prof_turno_dia[(s.professor_id, s.turno_id, s.dia)].append(s.aula)
+        if s.professor_id is not None:
+            prof_turno_dia[(s.professor_id, s.turno_id, s.dia)].append(s.aula)
     for aulas_list in prof_turno_dia.values():
         if len(aulas_list) >= 2:
             ord_aulas = sorted(set(aulas_list))

@@ -1,0 +1,11 @@
+PySide6
+ortools
+openpyxl
+pydantic
+google-genai
+python-docx
+pdfplumber
+pymupdf
+xlrd
+pillow
+pytest

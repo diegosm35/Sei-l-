@@ -9,6 +9,10 @@ RANKING_MIN = 1
 RANKING_MAX = 150
 RANKING_PADRAO = 75
 
+# Aula de disciplina que ainda não tem professor: entra na grade e aparece marcada.
+SEM_PROFESSOR = "Sem professor"
+COR_SEM_PROFESSOR = "#111827"
+
 
 def clamp_ranking(valor: int | None) -> int:
     if valor is None:
@@ -196,6 +200,13 @@ class Turma:
     nome: str
     turno_id: int
     ordem: int = 0
+    # Segundo turno onde entram as aulas que não cabem no turno principal.
+    contraturno_id: int | None = None
+
+    def turnos_ids(self) -> list[int]:
+        if self.contraturno_id is None or self.contraturno_id == self.turno_id:
+            return [self.turno_id]
+        return [self.turno_id, self.contraturno_id]
 
 
 @dataclass
@@ -213,6 +224,12 @@ class TurmaDisciplina:
     horarios_especificos: dict[int, list[int]] = field(default_factory=dict)
     # Marcação explícita quando confirmada como Aula Extra pelo gestor
     eh_aula_extra: bool = False
+    # Aulas que continuam cadastradas (e na carga do professor), mas não entram na grade.
+    aulas_fora: int = 0
+
+    @property
+    def aulas_programadas(self) -> int:
+        return max(0, self.aulas_semanais - self.aulas_fora)
 
     def slots_especificos_validos(self, turno: Turno) -> set[tuple[int, int]]:
         if not self.tem_horarios_especificos:
@@ -231,7 +248,7 @@ class HorarioSlot:
     turno_id: int
     turma_id: int
     disciplina_id: int
-    professor_id: int
+    professor_id: int | None
     dia: int
     aula: int
     fixo: bool = False
@@ -290,6 +307,17 @@ class ItemAulaExtra:
 
 
 @dataclass
+class ItemAulaFora:
+    professor_nome: str
+    professor_ranking: int | None  # None = sem professor
+    turno_nome: str
+    turma_nome: str
+    disciplina_nome: str
+    aulas_disciplina: int
+    aulas_fora: int
+
+
+@dataclass
 class ResumoProfessorCarga:
     professor_id: int
     professor_nome: str
@@ -310,3 +338,4 @@ class RelatorioCargaEscola:
     total_aulas_sem_professor: int = 0
     professores: list[ResumoProfessorCarga] = field(default_factory=list)
     itens_extras: list[ItemAulaExtra] = field(default_factory=list)
+    itens_fora: list[ItemAulaFora] = field(default_factory=list)

@@ -7,16 +7,16 @@ import html
 from pathlib import Path
 
 from PySide6.QtCore import QMarginsF
-from PySide6.QtGui import QPageLayout, QPageSize, QPdfWriter, QTextDocument
+from PySide6.QtGui import QPageLayout, QPageSize, QPainter, QPdfWriter, QTextDocument
 
 from ceep_horario.constants import DIA_NOME
-from ceep_horario.models import Escola, HorarioSlot, Professor, Turma, TurmaDisciplina, Turno
+from ceep_horario.models import Escola, HorarioSlot, Professor, Turma, TurmaDisciplina, Turno, COR_SEM_PROFESSOR, SEM_PROFESSOR
 
 
 def _cell_style_geminada(is_gem: bool, cor: str) -> str:
     borda = cor or "#2563EB"
     bg = "#EFF6FF" if is_gem else "#FFFFFF"
-    return f"border-left: 4px solid {borda}; background-color: {bg}; padding: 6px; vertical-align: middle;"
+    return f"border: 1px solid #475569; border-left: 4px solid {borda}; background-color: {bg}; padding: 6px; vertical-align: middle;"
 
 
 def _build_turma_html(
@@ -58,13 +58,12 @@ def _build_turma_html(
                 disc = discs_map.get(slot.disciplina_id)
                 prof = profs_map.get(slot.professor_id)
                 d_nome = html.escape(disc.nome if disc else "Disciplina")
-                p_nome = html.escape(prof.nome_exibicao if prof else "Professor")
-                cor = prof.cor if prof else "#2563EB"
+                p_nome = html.escape(prof.nome_exibicao if prof else SEM_PROFESSOR)
+                cor = prof.cor if prof else COR_SEM_PROFESSOR
                 is_gem = (dia, aula) in geminados
-                badge = " <span class='gem'>GEM</span>" if is_gem else ""
                 tds.append(
                     f"<td style='{_cell_style_geminada(is_gem, cor)}'>"
-                    f"<div class='disc'>{d_nome}{badge}</div>"
+                    f"<div class='disc'>{d_nome}</div>"
                     f"<div class='prof'>{p_nome}</div>"
                     f"</td>"
                 )
@@ -80,11 +79,11 @@ def _build_turma_html(
     return f"""
     <div class='page-block'>
       <div class='header'>
-        <div class='school'>{html.escape(escola.nome)}</div>
-        <div class='sub'>Ano Letivo {html.escape(escola.ano_letivo)}{cidade_txt} &nbsp;|&nbsp; Turno: <strong>{html.escape(turno.nome)}</strong></div>
-        <div class='title'>Horário da Turma: {html.escape(turma.nome)}</div>
+        <div class='school' align='center'>{html.escape(escola.nome)}</div>
+        <div class='sub' align='center'>Ano Letivo {html.escape(escola.ano_letivo)}{cidade_txt} &nbsp;|&nbsp; Turno: <strong>{html.escape(turno.nome)}</strong></div>
+        <div class='title' align='center'>Horário da Turma: {html.escape(turma.nome)}{' (contraturno)' if turno.id != turma.turno_id else ''}</div>
       </div>
-      <table>
+      <table width='100%' cellspacing='0'>
         <thead>
           <tr><th style='width: 110px;'>Aula</th>{cab_dias}</tr>
         </thead>
@@ -142,7 +141,7 @@ def _build_professor_html(
             linhas.append("<tr>" + "".join(tds) + "</tr>")
         blocos_turno.append(
             f"<h3>Turno: {html.escape(turno.nome)} ({len(por_turno[t_id])} aulas)</h3>"
-            f"<table><thead><tr><th style='width:110px;'>Aula</th>{cab_dias}</tr></thead>"
+            f"<table width='100%' cellspacing='0'><thead><tr><th style='width:110px;'>Aula</th>{cab_dias}</tr></thead>"
             f"<tbody>{''.join(linhas)}</tbody></table>"
         )
 
@@ -150,9 +149,9 @@ def _build_professor_html(
     return f"""
     <div class='page-block'>
       <div class='header'>
-        <div class='school'>{html.escape(escola.nome)}</div>
-        <div class='sub'>Ano Letivo {html.escape(escola.ano_letivo)}{cidade_txt} &nbsp;|&nbsp; Total alocado: <strong>{len(slots_prof)} aulas/semana</strong></div>
-        <div class='title'>Horário Individual do(a) Professor(a): {html.escape(professor.nome)}</div>
+        <div class='school' align='center'>{html.escape(escola.nome)}</div>
+        <div class='sub' align='center'>Ano Letivo {html.escape(escola.ano_letivo)}{cidade_txt} &nbsp;|&nbsp; Total alocado: <strong>{len(slots_prof)} aulas/semana</strong></div>
+        <div class='title' align='center'>Horário Individual do(a) Professor(a): {html.escape(professor.nome_exibicao)}</div>
       </div>
       {''.join(blocos_turno) if blocos_turno else '<p>Nenhuma aula alocada para este professor.</p>'}
       <div class='footer'>Gerado pelo aplicativo CEEP Horário • Zero Choques</div>
@@ -163,30 +162,28 @@ def _build_professor_html(
 def _render_html_to_pdf(body_blocks: list[str], output_path: str | Path) -> None:
     css = """
     <style>
-      body { font-family: 'Segoe UI', Arial, sans-serif; color: #0F172A; font-size: 9.5pt; }
+      body { font-family: 'Segoe UI', Arial, sans-serif; color: #0F172A; font-size: 12pt; }
       .page-block { page-break-after: always; }
       .page-block:last-child { page-break-after: auto; }
       .header { border-bottom: 2px solid #1E3A8A; padding-bottom: 8px; margin-bottom: 12px; }
-      .school { font-size: 13pt; font-weight: 700; color: #1E3A8A; }
-      .sub { font-size: 9pt; color: #475569; margin-top: 2px; }
-      .title { font-size: 11.5pt; font-weight: 700; color: #0F172A; margin-top: 6px; }
-      h3 { font-size: 10pt; color: #1E40AF; margin: 10px 0 6px 0; }
+      .school { font-size: 22pt; font-weight: 700; color: #1E3A8A; }
+      .sub { font-size: 12pt; color: #475569; margin-top: 2px; }
+      .title { font-size: 17pt; font-weight: 700; color: #0F172A; margin-top: 6px; }
+      h3 { font-size: 13pt; color: #1E40AF; margin: 10px 0 6px 0; }
       table { width: 100%; border-collapse: collapse; margin-bottom: 10px; }
-      th { background-color: #1E3A8A; color: #FFFFFF; padding: 7px 6px; text-align: center; border: 1px solid #CBD5E1; font-size: 9pt; }
-      td { border: 1px solid #CBD5E1; text-align: left; }
+      th { background-color: #1E3A8A; color: #FFFFFF; padding: 7px 6px; text-align: center; border: 1px solid #CBD5E1; font-size: 12pt; }
+      td { border: 1px solid #475569; text-align: left; }
       td.col-aula { background-color: #F1F5F9; text-align: center; padding: 6px; }
       td.vazio { text-align: center; color: #94A3B8; padding: 6px; font-style: italic; }
       td.inativo { text-align: center; background-color: #F8FAFC; color: #CBD5E1; padding: 6px; }
-      tr.intervalo td { background-color: #FEF3C7; color: #92400E; font-weight: 700; text-align: center; padding: 4px; font-size: 8.5pt; }
-      .hora { font-size: 8pt; color: #475569; }
-      .disc { font-weight: 700; font-size: 9pt; color: #0F172A; }
-      .prof { font-size: 8.5pt; color: #334155; margin-top: 2px; }
-      .gem { background-color: #2563EB; color: #FFFFFF; font-size: 7pt; padding: 1px 4px; border-radius: 3px; font-weight: 700; }
+      tr.intervalo td { background-color: #FEF3C7; color: #92400E; font-weight: 700; text-align: center; padding: 4px; font-size: 10.5pt; }
+      .hora { font-size: 9.5pt; color: #475569; }
+      .disc { font-weight: 700; font-size: 12.5pt; color: #0F172A; }
+      .prof { font-size: 11.5pt; color: #334155; margin-top: 2px; }
+      .gem { background-color: #2563EB; color: #FFFFFF; font-size: 8pt; padding: 1px 4px; border-radius: 3px; font-weight: 700; }
       .footer { font-size: 8pt; color: #64748B; text-align: right; margin-top: 8px; }
     </style>
     """
-    html_full = f"<html><head><meta charset='utf-8'>{css}</head><body>{''.join(body_blocks)}</body></html>"
-
     writer = QPdfWriter(str(output_path))
     writer.setResolution(150)
     layout = QPageLayout(
@@ -196,10 +193,25 @@ def _render_html_to_pdf(body_blocks: list[str], output_path: str | Path) -> None
         QPageLayout.Unit.Millimeter,
     )
     writer.setPageLayout(layout)
+    largura, altura = writer.width(), writer.height()
 
-    doc = QTextDocument()
-    doc.setHtml(html_full)
-    doc.print_(writer)
+    painter = QPainter(writer)
+    for i, bloco in enumerate(body_blocks):
+        if i:
+            writer.newPage()
+        doc = QTextDocument()
+        doc.documentLayout().setPaintDevice(writer)
+        doc.setDocumentMargin(0)
+        doc.setHtml(f"<html><head><meta charset='utf-8'>{css}</head><body>{bloco}</body></html>")
+        doc.setTextWidth(largura)
+        # Se não couber na folha, reduz tudo por igual em vez de quebrar em duas.
+        escala = min(1.0, altura / doc.size().height())
+        painter.save()
+        painter.translate(largura * (1 - escala) / 2, 0)
+        painter.scale(escala, escala)
+        doc.drawContents(painter)
+        painter.restore()
+    painter.end()
 
 
 def exportar_pdf_completo(
@@ -229,11 +241,13 @@ def exportar_pdf_completo(
             if tm.id is not None and (turma_unica_id is None or tm.id == turma_unica_id)
         ]
         for tm in turmas_filtradas:
-            turno = turnos_map.get(tm.turno_id)
-            if not turno:
-                continue
-            slots_tm = [s for s in slots if s.turma_id == tm.id]
-            blocos.append(_build_turma_html(escola, turno, tm, slots_tm, profs_map, discs_map))
+            for turno_id in tm.turnos_ids():
+                turno = turnos_map.get(turno_id)
+                slots_tm = [s for s in slots if s.turma_id == tm.id and s.turno_id == turno_id]
+                # O contraturno só ganha página quando tem aula.
+                if not turno or (turno_id != tm.turno_id and not slots_tm):
+                    continue
+                blocos.append(_build_turma_html(escola, turno, tm, slots_tm, profs_map, discs_map))
 
     if incluir_professores:
         profs_filtrados = [

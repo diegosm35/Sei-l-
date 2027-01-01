@@ -17,13 +17,13 @@ from PySide6.QtWidgets import (
 )
 
 from ceep_horario.constants import DIA_NOME
-from ceep_horario.models import HorarioSlot, Professor, Turma, TurmaDisciplina, Turno
+from ceep_horario.models import HorarioSlot, Professor, Turma, TurmaDisciplina, Turno, COR_SEM_PROFESSOR, SEM_PROFESSOR
 
 
 def _tinted_bg(hex_color: str, geminada: bool) -> str:
-    c = QColor(hex_color or "#2563EB")
+    c = QColor(hex_color or "#1F6F6A")
     if not c.isValid():
-        c = QColor("#2563EB")
+        c = QColor("#1F6F6A")
     alpha = 0.14 if geminada else 0.08
     r = int(255 * (1 - alpha) + c.red() * alpha)
     g = int(255 * (1 - alpha) + c.green() * alpha)
@@ -51,6 +51,7 @@ class ScheduleGridWidget(QWidget):
 
         self.hint_label = QLabel("")
         self.hint_label.setObjectName("SubTitle")
+        self.hint_label.setWordWrap(True)
         layout.addWidget(self.hint_label)
 
         self.table = QTableWidget()
@@ -71,6 +72,7 @@ class ScheduleGridWidget(QWidget):
         profs_map: dict[int, Professor],
         discs_map: dict[int, TurmaDisciplina],
         interactive: bool = True,
+        conflitos: dict[tuple[int, int], str] | None = None,
     ) -> None:
         self._interactive = interactive
         self._selected_slot = None
@@ -112,74 +114,108 @@ class ScheduleGridWidget(QWidget):
                     is_gem = (dia, aula) in gem_top or (dia, aula) in gem_bot
                     gem_lbl = "GEMINADA" if is_gem else ""
                     lock_txt = "[FIXA] " if slot.fixo else ""
+                    motivo = (conflitos or {}).get((dia, aula), "")
+                    if motivo:
+                        lock_txt = "⚠ " + lock_txt
                     self._set_filled_cell(
                         row=row,
                         col=col,
                         title=f"{lock_txt}{disc.nome if disc else 'Disciplina'}",
-                        subtitle=prof.nome_exibicao if prof else "Professor",
-                        cor=prof.cor if prof else "#2563EB",
+                        subtitle=prof.nome_exibicao if prof else SEM_PROFESSOR,
+                        cor=prof.cor if prof else COR_SEM_PROFESSOR,
                         gem_badge=gem_lbl,
                         is_gem=is_gem,
                     )
+                    if motivo:
+                        card = self.table.cellWidget(row, col)
+                        base = card.property("baseStyle") + " border: 3px solid #DC2626;"
+                        card.setProperty("baseStyle", base)
+                        card.setStyleSheet(f"QFrame {{ {base} }}")
+                        card.setToolTip(motivo)
 
     def render_professor_grid(
         self,
-        turno: Turno,
+        turnos: list[Turno],
         professor: Professor,
         slots_prof: list[HorarioSlot],
         turmas_map: dict[int, Turma],
         discs_map: dict[int, TurmaDisciplina],
     ) -> None:
+        """Semana do professor com todos os turnos, um embaixo do outro."""
         self._interactive = False
         self._selected_slot = None
-        self._turno = turno
+        self._turno = None
         self.hint_label.setText(
-            f"Visualização individual do(a) Prof. {professor.nome} no turno {turno.nome} "
+            f"Visualização individual do(a) Prof. {professor.nome_exibicao} em todos os turnos "
             "(células em cinza claro indicam horários em que o professor está indisponível)."
         )
 
-        grid = {(s.dia, s.aula): s for s in slots_prof if s.turno_id == turno.id}
-        dias = sorted(turno.dias_semana)
-        max_aulas = turno.max_aulas_dia()
-        disp = professor.slots_disponiveis_no_turno(turno)
+        self.table.clear()
+        self.table.clearSpans()
+        self._row_to_aula.clear()
+        self._col_to_dia.clear()
+        dias = sorted({d for t in turnos for d in t.dias_semana})
+        self.table.setRowCount(sum(t.max_aulas_dia() + 1 for t in turnos))
+        self.table.setColumnCount(len(dias) + 1)
+        self.table.setHorizontalHeaderLabels(["Horário / Aula"] + [DIA_NOME[d] for d in dias])
+        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        for col, dia in enumerate(dias, start=1):
+            self._col_to_dia[col] = dia
+            self.table.horizontalHeader().setSectionResizeMode(col, QHeaderView.ResizeMode.Stretch)
 
-        gem_set: set[tuple[int, int]] = set()
-        for dia in dias:
-            for a in range(1, max_aulas):
-                s1, s2 = grid.get((dia, a)), grid.get((dia, a + 1))
-                if s1 and s2 and s1.turma_id == s2.turma_id and s1.disciplina_id == s2.disciplina_id:
-                    gem_set.add((dia, a))
-                    gem_set.add((dia, a + 1))
+        row = 0
+        for turno in turnos:
+            grid = {(s.dia, s.aula): s for s in slots_prof if s.turno_id == turno.id}
+            disp = professor.slots_disponiveis_no_turno(turno)
+            self.table.setSpan(row, 0, 1, len(dias) + 1)
+            faixa = self._item_fixo(turno.nome.upper(), "#16233A", "#FFFFFF")
+            self.table.setItem(row, 0, faixa)
+            self.table.setRowHeight(row, 26)
+            row += 1
+            for aula in range(1, turno.max_aulas_dia() + 1):
+                ini, fim = turno.horario_texto(aula)
+                rotulo = f"{aula}ª Aula\n{ini} - {fim}" if ini and fim else f"{aula}ª Aula"
+                self.table.setItem(row, 0, self._item_fixo(rotulo, "#FAF9F6", "#1E293B"))
+                self.table.setRowHeight(row, 50)
+                for col, dia in self._col_to_dia.items():
+                    if dia not in turno.dias_semana or aula > turno.aulas_no_dia(dia):
+                        self._set_disabled_cell(row, col)
+                        continue
+                    slot = grid.get((dia, aula))
+                    if slot:
+                        tm = turmas_map.get(slot.turma_id)
+                        dc = discs_map.get(slot.disciplina_id)
+                        geminada = any(
+                            (v := grid.get((dia, aula + passo))) is not None
+                            and (v.turma_id, v.disciplina_id) == (slot.turma_id, slot.disciplina_id)
+                            for passo in (-1, 1)
+                        )
+                        self._set_filled_cell(
+                            row=row,
+                            col=col,
+                            title=tm.nome if tm else "Turma",
+                            subtitle=dc.nome if dc else "Disciplina",
+                            cor=professor.cor,
+                            gem_badge="GEMINADA" if geminada else "",
+                            is_gem=geminada,
+                            compacta=True,
+                        )
+                    elif (dia, aula) not in disp:
+                        self.table.setItem(row, col, self._item_fixo("Indisponível", "#F1EEE6", "#94A3B8"))
+                    else:
+                        self._set_empty_cell(row, col, False, text="Disponível")
+                row += 1
 
-        self._setup_table_structure(turno, dias, max_aulas)
-
-        for row, aula in self._row_to_aula.items():
-            for col, dia in self._col_to_dia.items():
-                if aula > turno.aulas_no_dia(dia):
-                    self._set_disabled_cell(row, col)
-                    continue
-                slot = grid.get((dia, aula))
-                if slot:
-                    tm = turmas_map.get(slot.turma_id)
-                    dc = discs_map.get(slot.disciplina_id)
-                    is_gem = (dia, aula) in gem_set
-                    self._set_filled_cell(
-                        row=row,
-                        col=col,
-                        title=tm.nome if tm else "Turma",
-                        subtitle=dc.nome if dc else "Disciplina",
-                        cor=professor.cor,
-                        gem_badge="GEMINADA" if is_gem else "",
-                        is_gem=is_gem,
-                    )
-                elif (dia, aula) not in disp:
-                    item = QTableWidgetItem("Indisponível")
-                    item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                    item.setForeground(QColor("#94A3B8"))
-                    item.setBackground(QColor("#F1F5F9"))
-                    self.table.setItem(row, col, item)
-                else:
-                    self._set_empty_cell(row, col, False, text="Disponível")
+    @staticmethod
+    def _item_fixo(texto: str, fundo: str, cor: str) -> QTableWidgetItem:
+        item = QTableWidgetItem(texto)
+        item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+        item.setBackground(QColor(fundo))
+        item.setForeground(QColor(cor))
+        fonte = item.font()
+        fonte.setBold(True)
+        item.setFont(fonte)
+        return item
 
     def _setup_table_structure(self, turno: Turno, dias: list[int], max_aulas: int) -> None:
         self.table.clear()
@@ -206,13 +242,13 @@ class ScheduleGridWidget(QWidget):
             lbl_txt = f"{aula}ª Aula\n{ini} - {fim}" if ini and fim else f"{aula}ª Aula"
             item_h = QTableWidgetItem(lbl_txt)
             item_h.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            item_h.setBackground(QColor("#F8FAFC"))
+            item_h.setBackground(QColor("#FAF9F6"))
             item_h.setForeground(QColor("#1E293B"))
             f = item_h.font()
             f.setBold(True)
             item_h.setFont(f)
             self.table.setItem(row_idx, 0, item_h)
-            self.table.setRowHeight(row_idx, 74)
+            self.table.setRowHeight(row_idx, 82)
             row_idx += 1
 
             if has_break and aula == turno.intervalo_apos_aula:
@@ -231,16 +267,16 @@ class ScheduleGridWidget(QWidget):
     def _set_disabled_cell(self, row: int, col: int) -> None:
         item = QTableWidgetItem("—")
         item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-        item.setBackground(QColor("#F8FAFC"))
-        item.setForeground(QColor("#CBD5E1"))
+        item.setBackground(QColor("#FAF9F6"))
+        item.setForeground(QColor("#D6D1C4"))
         self.table.setItem(row, col, item)
 
     def _set_empty_cell(self, row: int, col: int, interactive: bool, text: str = "Horário livre") -> None:
         card = QFrame()
         card.setProperty("cellType", "empty")
         card.setStyleSheet(
-            "QFrame { background: #FFFFFF; border: 1px dashed #E2E8F0; border-radius: 6px; margin: 3px; }"
-            + ("QFrame:hover { border-color: #93C5FD; background: #F8FAFC; }" if interactive else "")
+            "QFrame { background: #FFFFFF; border: 1px dashed #E4E0D6; border-radius: 6px; margin: 3px; }"
+            + ("QFrame:hover { border-color: #B9D8D4; background: #FAF9F6; }" if interactive else "")
         )
         lay = QVBoxLayout(card)
         lay.setContentsMargins(6, 4, 6, 4)
@@ -259,36 +295,42 @@ class ScheduleGridWidget(QWidget):
         cor: str,
         gem_badge: str,
         is_gem: bool,
+        compacta: bool = False,
     ) -> None:
+        margem = 1 if compacta else 3
         bg = _tinted_bg(cor, is_gem)
         card = QFrame()
-        card.setProperty("baseStyle", f"background-color: {bg}; border: 1px solid #CBD5E1; border-left: 5px solid {cor}; border-radius: 6px; margin: 3px;")
+        card.setProperty("baseStyle", f"background-color: {bg}; border: 1px solid #D6D1C4; border-left: 5px solid {cor}; border-radius: 6px; margin: {margem}px;")
         card.setStyleSheet(f"QFrame {{ {card.property('baseStyle')} }}")
 
         lay = QVBoxLayout(card)
-        lay.setContentsMargins(8, 5, 6, 5)
-        lay.setSpacing(2)
+        lay.setContentsMargins(8, *((0, 6, 0) if compacta else (5, 6, 5)))
+        lay.setSpacing(0 if compacta else 2)
 
         top = QHBoxLayout()
         top.setSpacing(4)
         lbl_t = QLabel(title)
-        lbl_t.setStyleSheet("font-weight: 700; font-size: 9pt; color: #0F172A; border: none; background: transparent;")
+        lbl_t.setStyleSheet("font-weight: 700; font-size: 9pt; color: #16233A; border: none; background: transparent;")
         lbl_t.setWordWrap(True)
         top.addWidget(lbl_t, 1)
 
         if gem_badge:
-            badge = QLabel("GEM")
+            badge = QLabel("G")
             badge.setToolTip("Aula Geminada (bloco consecutivo)")
             badge.setStyleSheet(
-                "background-color: #2563EB; color: #FFFFFF; font-size: 7pt; font-weight: 700; "
+                "background-color: #1F6F6A; color: #FFFFFF; font-size: 7pt; font-weight: 700; "
                 "padding: 1px 5px; border-radius: 4px; border: none;"
             )
-            top.addWidget(badge, 0, Qt.AlignmentFlag.AlignTop)
         lay.addLayout(top)
+        base_row = QHBoxLayout()
+        base_row.setSpacing(4)
 
         lbl_s = QLabel(subtitle)
         lbl_s.setStyleSheet("font-size: 8.5pt; color: #334155; border: none; background: transparent;")
-        lay.addWidget(lbl_s)
+        base_row.addWidget(lbl_s, 1)
+        if gem_badge:
+            base_row.addWidget(badge)
+        lay.addLayout(base_row)
 
         self.table.setCellWidget(row, col, card)
 
@@ -302,14 +344,14 @@ class ScheduleGridWidget(QWidget):
                 base = w.property("baseStyle")
                 if base:
                     if is_sel:
-                        w.setStyleSheet(f"QFrame {{ {base} border: 2px solid #2563EB; }}")
+                        w.setStyleSheet(f"QFrame {{ {base} border: 2px solid #1F6F6A; }}")
                     else:
                         w.setStyleSheet(f"QFrame {{ {base} }}")
                 else:
                     if is_sel:
-                        w.setStyleSheet("QFrame { background: #EFF6FF; border: 2px solid #2563EB; border-radius: 6px; margin: 3px; }")
+                        w.setStyleSheet("QFrame { background: #EEF6F5; border: 2px solid #1F6F6A; border-radius: 6px; margin: 3px; }")
                     else:
-                        w.setStyleSheet("QFrame { background: #FFFFFF; border: 1px dashed #E2E8F0; border-radius: 6px; margin: 3px; }")
+                        w.setStyleSheet("QFrame { background: #FFFFFF; border: 1px dashed #E4E0D6; border-radius: 6px; margin: 3px; }")
 
     def _on_cell_clicked(self, row: int, col: int) -> None:
         if not self._interactive:

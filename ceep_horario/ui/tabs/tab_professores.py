@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, Signal, QSize
 from PySide6.QtGui import QColor, QPixmap
 from PySide6.QtWidgets import (
+    QStyledItemDelegate,
     QCheckBox,
     QColorDialog,
     QComboBox,
@@ -23,15 +24,35 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ceep_horario.constants import DIAS_SEMANA, PALETA_CORES
+from ceep_horario.constants import DIAS_SEMANA, PALETA_CORES, proxima_cor
 from ceep_horario.database import Database
 from ceep_horario.models import RANKING_MAX, RANKING_MIN, Professor, Turno
+from ceep_horario.ui.dialogs.atribuir_dialog import AtribuirDialog
 from ceep_horario.ui.widgets.availability_matrix import AvailabilityMatrixWidget
+
+
+PAPEL_CARGA = Qt.ItemDataRole.UserRole + 1
+
+
+class _BarraDeCarga(QStyledItemDelegate):
+    """Desenha, no rodapé de cada professor, quanto da carga semanal já está atribuída."""
+
+    def sizeHint(self, option, index) -> QSize:
+        return super().sizeHint(option, index) + QSize(0, 8)
+
+    def paint(self, painter, option, index) -> None:
+        super().paint(painter, option, index)
+        fracao = index.data(PAPEL_CARGA) or 0.0
+        trilho = option.rect.adjusted(36, 0, -12, -5)
+        trilho.setTop(trilho.bottom() - 3)
+        painter.fillRect(trilho, QColor("#E4E0D6"))
+        trilho.setWidth(int(trilho.width() * fracao))
+        painter.fillRect(trilho, QColor("#1F6F6A"))
 
 
 def _color_icon(hex_color: str) -> QPixmap:
     pm = QPixmap(14, 14)
-    pm.fill(QColor(hex_color or "#2563EB"))
+    pm.fill(QColor(hex_color or "#1F6F6A"))
     return pm
 
 
@@ -246,7 +267,7 @@ class TabProfessores(QWidget):
         self.chk_limite_rigoroso = QCheckBox(
             "Questionário de Atuação (Regra Rígida): limitar quantos dias e turnos o professor poderá atuar"
         )
-        self.chk_limite_rigoroso.setStyleSheet("font-weight: 700; color: #1E3A8A;")
+        self.chk_limite_rigoroso.setStyleSheet("font-weight: 700; color: #16233A;")
         self.chk_limite_rigoroso.stateChanged.connect(self._on_quest_toggled)
         q_head.addWidget(self.chk_limite_rigoroso)
         q_head.addStretch()
@@ -312,6 +333,11 @@ class TabProfessores(QWidget):
         self.lbl_aloc_info = QLabel("")
         self.lbl_aloc_info.setObjectName("SubTitle")
         foot.addWidget(self.lbl_aloc_info, 1)
+        self.btn_atribuir = QPushButton("Turmas e Matérias...")
+        self.btn_atribuir.setObjectName("PrimaryBtn")
+        self.btn_atribuir.setToolTip("Escolha de uma vez as turmas e matérias deste professor.")
+        self.btn_atribuir.clicked.connect(self._atribuir_materias)
+        foot.addWidget(self.btn_atribuir)
         self.btn_salvar = QPushButton("Salvar Professor")
         self.btn_salvar.setObjectName("SuccessBtn")
         self.btn_salvar.clicked.connect(self._save_professor)
@@ -417,20 +443,16 @@ class TabProfessores(QWidget):
 
         for idx, p in enumerate(profs):
             atrib = aloc_map.get(p.id, 0) if p.id is not None else 0
-            t_names = ", ".join(turnos_nome[tid] for tid in p.turnos_trabalho if tid in turnos_nome) or "Sem turno"
-            extra_tag = f" (+{atrib - p.carga_horaria} EXTRA)" if atrib > p.carga_horaria else ""
-            lim_tag = f" · Máx {p.max_dias_atuacao}d" if p.max_dias_atuacao else ""
-            status_mark = "[EXTRA]" if atrib > p.carga_horaria else ("●" if atrib == p.carga_horaria else "•")
-            item = QListWidgetItem(
-                f"#{p.ranking:03d}  {p.nome}\n"
-                f"   {status_mark} {atrib}/{p.carga_horaria} aulas{extra_tag}{lim_tag} · {t_names}"
-            )
+            item = QListWidgetItem(self._texto_da_lista(p, atrib, turnos_nome))
             item.setData(Qt.ItemDataRole.UserRole, p.id)
             item.setIcon(_color_icon(p.cor))
+            item.setData(PAPEL_CARGA, min(1.0, atrib / p.carga_horaria) if p.carga_horaria else 0.0)
             self.list_profs.addItem(item)
             if p.id == prev_id:
                 sel_row = idx
 
+        self.list_profs.setItemDelegate(_BarraDeCarga(self.list_profs))
+        self.list_profs.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._loading = False
         self._filter_list(self.ed_busca.text())
 
@@ -487,6 +509,7 @@ class TabProfessores(QWidget):
     def _load_prof_into_form(self, prof: Professor) -> None:
         self._loading = True
         self._current_prof_id = prof.id
+        self.btn_atribuir.setEnabled(True)
         self._current_color = prof.cor or PALETA_CORES[0]
         self.lbl_form_title.setText(f"Editar Professor — #{prof.ranking} {prof.nome}")
         self.ed_nome.setText(prof.nome)
@@ -529,8 +552,8 @@ class TabProfessores(QWidget):
     def _new_professor(self) -> None:
         self._loading = True
         self._current_prof_id = None
-        qtd = len(self.db.list_professores())
-        self._current_color = PALETA_CORES[qtd % len(PALETA_CORES)]
+        self.btn_atribuir.setEnabled(False)
+        self._current_color = proxima_cor([p.cor for p in self.db.list_professores()])
         self.lbl_form_title.setText("Novo Professor")
         self.ed_nome.clear()
         self.ed_apelido.clear()
@@ -691,6 +714,39 @@ class TabProfessores(QWidget):
         self._current_prof_id = saved_id
         self.refresh()
         self.data_changed.emit()
+
+    def _atribuir_materias(self) -> None:
+        if self._current_prof_id is None:
+            return
+        if not self.db.list_disciplinas():
+            QMessageBox.information(self, "CEEP Horário", "Cadastre primeiro as turmas e matérias na aba 3.")
+            return
+        if AtribuirDialog(self.db, self._current_prof_id, self).exec():
+            self._atualizar_cargas()
+            self.data_changed.emit()
+
+    def _atualizar_cargas(self) -> None:
+        """Só os contadores: recarregar o formulário perderia o que ainda não foi salvo."""
+        aloc = self.db.aulas_atribuidas_por_professor()
+        profs = {p.id: p for p in self.db.list_professores()}
+        nomes = {t.id: t.nome for t in self._turnos_ativos}
+        for i in range(self.list_profs.count()):
+            item = self.list_profs.item(i)
+            p = profs.get(item.data(Qt.ItemDataRole.UserRole))
+            if p:
+                item.setText(self._texto_da_lista(p, aloc.get(p.id, 0), nomes))
+        self._update_stats_badge()
+
+    @staticmethod
+    def _texto_da_lista(p: Professor, atrib: int, turnos_nome: dict) -> str:
+        t_names = ", ".join(turnos_nome[tid] for tid in p.turnos_trabalho if tid in turnos_nome) or "Sem turno"
+        extra_tag = f" (+{atrib - p.carga_horaria} EXTRA)" if atrib > p.carga_horaria else ""
+        lim_tag = f" · Máx {p.max_dias_atuacao}d" if p.max_dias_atuacao else ""
+        status_mark = "[EXTRA]" if atrib > p.carga_horaria else ("●" if atrib == p.carga_horaria else "•")
+        return (
+            f"#{p.ranking:03d}  {p.nome}\n"
+            f"   {status_mark} {atrib}/{p.carga_horaria} aulas{extra_tag}{lim_tag} · {t_names}"
+        )
 
     def _delete_professor(self) -> None:
         if self._current_prof_id is None:

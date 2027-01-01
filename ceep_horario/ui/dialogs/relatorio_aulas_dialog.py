@@ -22,9 +22,11 @@ from PySide6.QtWidgets import (
 
 from ceep_horario.database import Database
 from ceep_horario.reports import (
+    COLUNAS_FORA,
     calcular_relatorio_carga_aulas,
     exportar_relatorio_carga_csv,
     exportar_relatorio_carga_excel,
+    linha_fora,
 )
 
 
@@ -68,9 +70,9 @@ class RelatorioAulasDialog(QDialog):
         # 4 KPIs Consolidados da Escola
         kpi_row = QHBoxLayout()
         kpi_row.setSpacing(10)
-        kpi_row.addWidget(self._kpi("Total de Aulas na Escola", _fmt_aulas(self.rel.total_aulas_escola), "#2563EB"), 1)
-        kpi_row.addWidget(self._kpi("Aulas Normais (Dentro do Limite)", _fmt_aulas(self.rel.total_aulas_normais), "#059669"), 1)
-        cor_ex = "#DC2626" if self.rel.total_aulas_extras > 0 else "#059669"
+        kpi_row.addWidget(self._kpi("Total de Aulas na Escola", _fmt_aulas(self.rel.total_aulas_escola), "#1F6F6A"), 1)
+        kpi_row.addWidget(self._kpi("Aulas Normais (Dentro do Limite)", _fmt_aulas(self.rel.total_aulas_normais), "#2F7D4F"), 1)
+        cor_ex = "#DC2626" if self.rel.total_aulas_extras > 0 else "#2F7D4F"
         kpi_row.addWidget(self._kpi("Aulas Extras (Além do Limite)", _fmt_aulas(self.rel.total_aulas_extras), cor_ex), 1)
         cor_sp = "#D97706" if self.rel.total_aulas_sem_professor > 0 else "#64748B"
         kpi_row.addWidget(self._kpi("Aulas Sem Professor", _fmt_aulas(self.rel.total_aulas_sem_professor), cor_sp), 1)
@@ -123,12 +125,12 @@ class RelatorioAulasDialog(QDialog):
                         f.setBold(True)
                         it.setFont(f)
                 elif p.status == "Limite atingido" and c == 7:
-                    it.setForeground(QColor("#1D4ED8"))
+                    it.setForeground(QColor("#185A56"))
                     f = it.font()
                     f.setBold(True)
                     it.setFont(f)
                 elif c == 7:
-                    it.setForeground(QColor("#059669"))
+                    it.setForeground(QColor("#2F7D4F"))
                 self.tbl_profs.setItem(r, c, it)
             self.tbl_profs.setRowHeight(r, 34)
 
@@ -185,6 +187,36 @@ class RelatorioAulasDialog(QDialog):
             self.tbl_extras,
             f"Quais Aulas São Extras ({_fmt_aulas(self.rel.total_aulas_extras)} em {_fmt_registros(len(self.rel.itens_extras))})",
         )
+
+        # Aba 3: Aulas que ficaram fora da programação
+        itens = self.rel.itens_fora
+        self.tbl_fora = QTableWidget(len(itens), len(COLUNAS_FORA))
+        self.tbl_fora.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.tbl_fora.verticalHeader().setVisible(False)
+        self.tbl_fora.setAlternatingRowColors(True)
+        self.tbl_fora.setHorizontalHeaderLabels(COLUNAS_FORA)
+        for col in range(len(COLUNAS_FORA)):
+            modo = QHeaderView.ResizeMode.Stretch if col in (1, 3, 4) else QHeaderView.ResizeMode.ResizeToContents
+            self.tbl_fora.horizontalHeader().setSectionResizeMode(col, modo)
+        for r, item in enumerate(itens):
+            for c, val in enumerate(linha_fora(item)):
+                it = QTableWidgetItem(str(val))
+                it.setToolTip(str(val))
+                if c in (0, 2, 5, 6):
+                    it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                it.setBackground(QColor("#FEF3C7"))
+                if c == 6:
+                    it.setForeground(QColor("#B91C1C"))
+                    f = it.font()
+                    f.setBold(True)
+                    it.setFont(f)
+                self.tbl_fora.setItem(r, c, it)
+            self.tbl_fora.setRowHeight(r, 34)
+        total_fora = sum(i.aulas_fora for i in itens)
+        self.tabs.addTab(
+            self.tbl_fora,
+            f"Fora da Programação ({_fmt_aulas(total_fora)} em {_fmt_registros(len(itens))})",
+        )
         root.addWidget(self.tabs, 1)
 
         # Rodapé exportação e fechar
@@ -206,7 +238,7 @@ class RelatorioAulasDialog(QDialog):
     def _kpi(titulo: str, valor: str, accent: str) -> QFrame:
         f = QFrame()
         f.setStyleSheet(
-            f"QFrame {{ background: #FFFFFF; border: 1px solid #E2E8F0; border-left: 4px solid {accent}; border-radius: 8px; }}"
+            f"QFrame {{ background: #FFFFFF; border: 1px solid #E4E0D6; border-left: 4px solid {accent}; border-radius: 8px; }}"
         )
         lay = QVBoxLayout(f)
         lay.setContentsMargins(12, 8, 12, 8)

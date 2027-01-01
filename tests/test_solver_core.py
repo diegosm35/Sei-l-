@@ -212,3 +212,26 @@ def test_09_troca_manual_bloqueia_choque_e_permite_troca_valida() -> None:
     assert ok2 is True
     erros, _ = validar_horario(novos, [turno], [p1, p2], [tm1, tm2], [d1, d2, d3])
     assert erros == []
+
+
+def test_aulas_do_professor_ficam_em_poucos_dias_seguidos(tmp_path: Path) -> None:
+    db = Database(tmp_path / "d.db")
+    turno = next(t for t in db.list_turnos() if t.nome == "Matutino")
+    prof = Professor(
+        id=None, nome="Ana", turnos_trabalho=[turno.id],
+        disponibilidade={turno.id: {d: [1, 2, 3, 4, 5] for d in turno.dias_semana}},
+    )
+    prof.id = db.save_professor(prof)
+    for nome in ("1º A", "1º B"):
+        turma = db.save_turma(Turma(id=None, nome=nome, turno_id=turno.id))
+        db.save_disciplina(TurmaDisciplina(id=None, turma_id=turma, nome="Biologia", aulas_semanais=4, professor_id=prof.id))
+
+    res = GeradorHorario(tempo_limite_segundos=12.0).gerar(
+        turnos=db.list_turnos(only_active=True), professores=db.list_professores(),
+        turmas=db.list_turmas(), disciplinas=db.list_disciplinas(),
+    )
+
+    # 8 aulas, no máximo 2 por turma em cada dia: cabem em 2 dias seguidos.
+    dias = sorted({s.dia for s in res.slots})
+    assert len(res.slots) == 8
+    assert len(dias) == 2 and dias[1] - dias[0] == 1

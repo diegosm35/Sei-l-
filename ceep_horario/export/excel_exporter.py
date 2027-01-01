@@ -11,7 +11,7 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
 from ceep_horario.constants import DIA_NOME
-from ceep_horario.models import Escola, HorarioSlot, Professor, Turma, TurmaDisciplina, Turno
+from ceep_horario.models import Escola, HorarioSlot, Professor, Turma, TurmaDisciplina, Turno, SEM_PROFESSOR
 
 
 def _safe_sheet_name(name: str, existing: set[str]) -> str:
@@ -57,11 +57,19 @@ def exportar_excel(
     used_names: set[str] = set()
 
     # 1. Uma aba por Turma
-    for tm in turmas:
-        turno = turnos_map.get(tm.turno_id)
+    folhas = [
+        (tm, turno_id)
+        for tm in turmas
+        for turno_id in tm.turnos_ids()
+        if turno_id == tm.turno_id or any(s.turma_id == tm.id and s.turno_id == turno_id for s in slots)
+    ]
+    for tm, turno_id in folhas:
+        turno = turnos_map.get(turno_id)
         if not turno or tm.id is None:
             continue
-        ws = wb.create_sheet(title=_safe_sheet_name(tm.nome, used_names))
+        contra = turno_id != tm.turno_id
+        nome_folha = f"{tm.nome[:18]} contraturno" if contra else tm.nome
+        ws = wb.create_sheet(title=_safe_sheet_name(nome_folha, used_names))
         dias = sorted(turno.dias_semana)
         max_aulas = turno.max_aulas_dia()
 
@@ -85,7 +93,7 @@ def exportar_excel(
             c.alignment = Alignment(horizontal="center", vertical="center")
             c.border = border
 
-        slots_tm = {(s.dia, s.aula): s for s in slots if s.turma_id == tm.id}
+        slots_tm = {(s.dia, s.aula): s for s in slots if s.turma_id == tm.id and s.turno_id == turno_id}
         gem_set: set[tuple[int, int]] = set()
         for dia in dias:
             for a in range(1, max_aulas):
@@ -120,7 +128,7 @@ def exportar_excel(
                     dc = discs_map.get(s.disciplina_id)
                     pr = profs_map.get(s.professor_id)
                     tag = " [GEM]" if (dia, aula) in gem_set else ""
-                    cell.value = f"{dc.nome if dc else ''}{tag}\n{pr.nome_exibicao if pr else ''}"
+                    cell.value = f"{dc.nome if dc else ''}{tag}\n{pr.nome_exibicao if pr else SEM_PROFESSOR}"
                     cell.font = Font(name="Segoe UI", size=9, bold=True)
                     if (dia, aula) in gem_set:
                         cell.fill = gem_fill
@@ -155,7 +163,7 @@ def exportar_excel(
         dc = discs_map.get(s.disciplina_id)
         ini, fim = tr.horario_texto(s.aula) if tr else ("", "")
         vals = [
-            pr.nome if pr else "",
+            pr.nome_exibicao if pr else SEM_PROFESSOR,
             tr.nome if tr else "",
             DIA_NOME.get(s.dia, str(s.dia)),
             f"{s.aula}ª Aula",
@@ -204,5 +212,5 @@ def exportar_csv(
                 f"{s.aula}ª",
                 f"{ini}-{fim}" if ini and fim else "",
                 dc.nome if dc else "",
-                pr.nome if pr else "",
+                pr.nome_exibicao if pr else SEM_PROFESSOR,
             ])

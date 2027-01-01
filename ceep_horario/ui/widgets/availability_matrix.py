@@ -44,8 +44,8 @@ class AvailabilityMatrixWidget(QWidget):
         layout.setSpacing(6)
 
         info = QLabel(
-            "Clique nas células para alternar: Preferencial (azul — prioridade máxima pelo Ranking 1-150) → "
-            "Livre (verde — aceita se ceder a ranking melhor) → Indisp. (cinza — bloqueado). "
+            "Clique nas células para alternar: Preferencial (verde escuro — prioridade máxima pelo Ranking 1-150) → "
+            "Livre (verde claro — aceita se ceder a ranking melhor) → Indisp. (cinza — bloqueado). "
             "Clique no cabeçalho de dia ou aula para alternar toda a coluna/linha."
         )
         info.setObjectName("SubTitle")
@@ -243,8 +243,8 @@ class AvailabilityMatrixWidget(QWidget):
                 f"Clique para alternar toda {DIA_NOME[dia]} no turno {turno.nome} (Livre → Preferencial → Indisp.)"
             )
             btn_dia.setStyleSheet(
-                "QPushButton { background: #E2E8F0; color: #1E293B; border: none; padding: 5px; font-weight: 700; }"
-                "QPushButton:hover { background: #CBD5E1; }"
+                "QPushButton { background: #E4E0D6; color: #1E293B; border: none; padding: 5px; font-weight: 700; }"
+                "QPushButton:hover { background: #D6D1C4; }"
             )
             btn_dia.clicked.connect(lambda _=False, tid=turno.id, d=dia: self._cycle_day(tid, d))
             grid.addWidget(btn_dia, 0, col)
@@ -255,8 +255,8 @@ class AvailabilityMatrixWidget(QWidget):
             btn_aula = QPushButton(txt)
             btn_aula.setToolTip(f"Clique para alternar a {aula}ª aula em todos os dias deste turno")
             btn_aula.setStyleSheet(
-                "QPushButton { background: #F1F5F9; color: #334155; border: 1px solid #E2E8F0; padding: 5px 8px; font-weight: 600; font-size: 9pt; }"
-                "QPushButton:hover { background: #E2E8F0; }"
+                "QPushButton { background: #F1EEE6; color: #334155; border: 1px solid #E4E0D6; padding: 5px 8px; font-weight: 600; font-size: 9pt; }"
+                "QPushButton:hover { background: #E4E0D6; }"
             )
             btn_aula.clicked.connect(lambda _=False, tid=turno.id, a=aula: self._cycle_aula(tid, a))
             grid.addWidget(btn_aula, aula, 0)
@@ -265,7 +265,7 @@ class AvailabilityMatrixWidget(QWidget):
                 if aula > turno.aulas_no_dia(dia):
                     lbl_na = QLabel("—")
                     lbl_na.setAlignment(Qt.AlignmentFlag.AlignCenter)
-                    lbl_na.setStyleSheet("color: #CBD5E1;")
+                    lbl_na.setStyleSheet("color: #D6D1C4;")
                     grid.addWidget(lbl_na, aula, col)
                     continue
 
@@ -286,26 +286,17 @@ class AvailabilityMatrixWidget(QWidget):
     @staticmethod
     def _style_slot_btn(btn: QPushButton, estado: int) -> None:
         if estado == STATE_PREF:
-            btn.setText("Preferencial")
-            btn.setStyleSheet(
-                "QPushButton { background-color: #DBEAFE; color: #1E40AF; border: 1.5px solid #3B82F6; "
-                "border-radius: 5px; font-weight: 700; font-size: 8.5pt; padding: 4px; }"
-                "QPushButton:hover { background-color: #BFDBFE; }"
-            )
+            texto, fundo, cor, borda, hover = "Preferencial", "#1F6F6A", "#FFFFFF", "#1F6F6A", "#185A56"
         elif estado == STATE_LIVRE:
-            btn.setText("Livre")
-            btn.setStyleSheet(
-                "QPushButton { background-color: #DCFCE7; color: #166534; border: 1px solid #86EFAC; "
-                "border-radius: 5px; font-weight: 700; font-size: 8.5pt; padding: 4px; }"
-                "QPushButton:hover { background-color: #BBF7D0; }"
-            )
+            texto, fundo, cor, borda, hover = "Livre", "#E5F1EF", "#1F6F6A", "#B9D8D4", "#D3E8E5"
         else:
-            btn.setText("Indisp.")
-            btn.setStyleSheet(
-                "QPushButton { background-color: #F1F5F9; color: #94A3B8; border: 1px solid #E2E8F0; "
-                "border-radius: 5px; font-weight: 600; font-size: 8.5pt; padding: 4px; }"
-                "QPushButton:hover { background-color: #E2E8F0; color: #475569; }"
-            )
+            texto, fundo, cor, borda, hover = "Indisp.", "#F1EEE6", "#9AA2B1", "#E4E0D6", "#E4E0D6"
+        btn.setText(texto)
+        btn.setStyleSheet(
+            f"QPushButton {{ background-color: {fundo}; color: {cor}; border: 1px solid {borda}; "
+            "border-radius: 9px; font-weight: 700; font-size: 8.5pt; padding: 4px; }"
+            f"QPushButton:hover {{ background-color: {hover}; }}"
+        )
 
     def _cycle_slot(self, turno_id: int, dia: int, aula: int, btn: QPushButton) -> None:
         atual = self._state.setdefault(turno_id, {}).setdefault(dia, {}).get(aula, STATE_INDISP)

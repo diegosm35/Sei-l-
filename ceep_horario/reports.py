@@ -13,9 +13,19 @@ from openpyxl.utils import get_column_letter
 from ceep_horario.database import Database
 from ceep_horario.models import (
     ItemAulaExtra,
+    ItemAulaFora,
     RelatorioCargaEscola,
     ResumoProfessorCarga,
 )
+
+
+COLUNAS_FORA = ["Rank", "Professor", "Turno", "Turma", "Disciplina", "Total de aulas", "Aulas fora"]
+
+
+def linha_fora(item: ItemAulaFora) -> list:
+    rank = "—" if item.professor_ranking is None else f"#{item.professor_ranking}"
+    return [rank, item.professor_nome, item.turno_nome, item.turma_nome, item.disciplina_nome,
+            item.aulas_disciplina, item.aulas_fora]
 
 
 def calcular_relatorio_carga_aulas(db: Database) -> RelatorioCargaEscola:
@@ -103,6 +113,29 @@ def calcular_relatorio_carga_aulas(db: Database) -> RelatorioCargaEscola:
             )
         )
 
+    # Aulas marcadas para ficar fora da programação (só listagem: os totais acima não mudam)
+    profs_por_id = {p.id: p for p in professores}
+    itens_fora: list[ItemAulaFora] = []
+    for d in discs:
+        if d.aulas_fora <= 0:
+            continue
+        p = profs_por_id.get(d.professor_id)
+        tm = turmas_ativas[d.turma_id]
+        itens_fora.append(
+            ItemAulaFora(
+                professor_nome=p.nome if p else "Sem professor",
+                professor_ranking=p.ranking if p else None,
+                turno_nome=turnos_ativos[tm.turno_id].nome,
+                turma_nome=tm.nome,
+                disciplina_nome=d.nome,
+                aulas_disciplina=d.aulas_semanais,
+                aulas_fora=min(d.aulas_fora, d.aulas_semanais),
+            )
+        )
+    itens_fora.sort(
+        key=lambda i: (i.professor_ranking is None, i.professor_ranking or 0, i.turno_nome, i.turma_nome, i.disciplina_nome)
+    )
+
     return RelatorioCargaEscola(
         total_aulas_escola=total_escola,
         total_aulas_normais=total_normais,
@@ -110,6 +143,7 @@ def calcular_relatorio_carga_aulas(db: Database) -> RelatorioCargaEscola:
         total_aulas_sem_professor=total_sem_prof,
         professores=resumos_prof,
         itens_extras=itens_extras,
+        itens_fora=itens_fora,
     )
 
 
@@ -214,6 +248,25 @@ def exportar_relatorio_carga_excel(
     for idx, w in enumerate([10, 28, 14, 26, 26, 18, 14, 42], start=1):
         ws2.column_dimensions[get_column_letter(idx)].width = w
 
+    # Aba 3: Aulas fora da programação
+    ws3 = wb.create_sheet(title="Fora da Programação")
+    for c_idx, h in enumerate(COLUNAS_FORA, start=1):
+        c = ws3.cell(row=1, column=c_idx, value=h)
+        c.fill = header_fill
+        c.font = header_font
+        c.alignment = Alignment(horizontal="center", vertical="center")
+        c.border = border
+    for r_idx, item in enumerate(rel.itens_fora, start=2):
+        for c_idx, v in enumerate(linha_fora(item), start=1):
+            cell = ws3.cell(row=r_idx, column=c_idx, value=v)
+            cell.border = border
+            cell.fill = extra_fill
+            cell.font = Font(name="Segoe UI", size=9.5, bold=c_idx == 7, color="B91C1C" if c_idx == 7 else "000000")
+            if c_idx in (1, 6, 7):
+                cell.alignment = Alignment(horizontal="center")
+    for idx, w in enumerate([10, 32, 14, 28, 28, 16, 14], start=1):
+        ws3.column_dimensions[get_column_letter(idx)].width = w
+
     wb.save(str(output_path))
 
 
@@ -253,3 +306,8 @@ def exportar_relatorio_carga_csv(output_path: str | Path, rel: RelatorioCargaEsc
                 it.aulas_extras,
                 it.observacao,
             ])
+        w.writerow([])
+        w.writerow(["AULAS FORA DA PROGRAMAÇÃO"])
+        w.writerow(COLUNAS_FORA)
+        for item in rel.itens_fora:
+            w.writerow(linha_fora(item))

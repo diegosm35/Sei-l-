@@ -31,6 +31,16 @@ from ceep_horario.ai.local_parser import extrair_lista_dias, extrair_lista_turno
 from ceep_horario.ai.schemas import AtribuicaoExtraida, DadosExtraidosDocumento, ProfessorExtraido
 from ceep_horario.database import Database
 from ceep_horario.models import Turno
+from ceep_horario.ui.matrizes_ui import adicionar_matrizes
+from ceep_horario.formulario import roteiro_formulario
+from ceep_horario.ui.dialogs.formulario_dialog import FormularioDialog
+from ceep_horario.planilhas import (
+    eh_modelo,
+    gerar_modelo_professores,
+    gerar_modelo_turmas,
+    importar_planilha,
+)
+from ceep_horario.ui.copias import guardar_copia
 
 
 class ExtractionWorker(QThread):
@@ -89,9 +99,10 @@ class ExtractionWorker(QThread):
 class ImportAIDialog(QDialog):
     """Diálogo completo para importar PDFs da Secretaria / Planilhas Excel com revisão editável."""
 
-    def __init__(self, db: Database, parent: QWidget | None = None) -> None:
+    def __init__(self, db: Database, parent: QWidget | None = None, contexto: str = "") -> None:
         super().__init__(parent)
         self.db = db
+        self.contexto = contexto  # "professores", "turmas" ou "" (os dois modelos)
         self._files: list[Path] = []
         self._worker: ExtractionWorker | None = None
         self._dados: DadosExtraidosDocumento | None = None
@@ -119,6 +130,9 @@ class ImportAIDialog(QDialog):
         sub.setWordWrap(True)
         root.addWidget(title)
         root.addWidget(sub)
+
+        root.addWidget(self._card_modelo())
+        root.addWidget(QLabel("Ou envie outro arquivo (Excel, PDF, CSV ou Word) para a IA ler:"))
 
         # Card de seleção de arquivo e motor de IA
         card_top = QFrame()
@@ -258,6 +272,92 @@ class ImportAIDialog(QDialog):
         foot.addWidget(self.btn_confirmar)
         root.addLayout(foot)
 
+    # ------------------------------------------------------------------
+    # PLANILHAS-MODELO
+    # ------------------------------------------------------------------
+    def _card_modelo(self) -> QFrame:
+        card = QFrame()
+        card.setObjectName("Card")
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(14, 12, 14, 12)
+        lay.setSpacing(8)
+
+        texto = QLabel("Planilha-modelo: baixe, preencha no Excel e envie de volta. Ela acrescenta e atualiza, sem apagar.")
+        texto.setWordWrap(True)
+        lay.addWidget(texto)
+
+        linha = QHBoxLayout()
+        self.botoes_modelo: dict[str, QPushButton] = {}
+        for tipo, rotulo in (("professores", "Professores"), ("turmas", "Turmas")):
+            if self.contexto in ("professores", "turmas") and tipo != self.contexto:
+                continue
+            botao = QPushButton(f"Baixar Planilha de {rotulo}")
+            botao.setAutoDefault(False)
+            botao.clicked.connect(lambda _=False, t=tipo: self._baixar_modelo(t))
+            linha.addWidget(botao)
+            self.botoes_modelo[tipo] = botao
+        self.btn_enviar_planilha = QPushButton("Enviar Planilha Preenchida")
+        self.btn_enviar_planilha.setObjectName("SuccessBtn")
+        self.btn_enviar_planilha.setAutoDefault(False)
+        self.btn_enviar_planilha.clicked.connect(self._escolher_planilha)
+        linha.addWidget(self.btn_enviar_planilha)
+        if self.contexto != "turmas":
+            self.btn_formulario = QPushButton("Formulário do Google...")
+            self.btn_formulario.setAutoDefault(False)
+            self.btn_formulario.setToolTip("Os professores respondem no Google e você envia a planilha de respostas aqui.")
+            self.btn_formulario.clicked.connect(self._mostrar_formulario)
+            linha.addWidget(self.btn_formulario)
+        if self.contexto != "professores":
+            self.btn_matriz = QPushButton("Adicionar Matriz do Curso (PDF)...")
+            self.btn_matriz.setAutoDefault(False)
+            self.btn_matriz.clicked.connect(lambda: adicionar_matrizes(self, self.db))
+            linha.addWidget(self.btn_matriz)
+        linha.addStretch()
+        lay.addLayout(linha)
+        return card
+
+    def _baixar_modelo(self, tipo: str) -> None:
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Salvar Planilha-Modelo", f"modelo_{tipo}.xlsx", "Planilha do Excel (*.xlsx)"
+        )
+        if not path:
+            return
+        gerar = gerar_modelo_professores if tipo == "professores" else gerar_modelo_turmas
+        try:
+            gerar(self.db, path)
+        except OSError as exc:
+            QMessageBox.critical(
+                self, "Erro ao Salvar", f"Não foi possível salvar. Feche o arquivo no Excel e tente de novo.\n\n{exc}"
+            )
+            return
+        QMessageBox.information(self, "Planilha Salva", f"Planilha salva em:\n{path}")
+
+    def _mostrar_formulario(self) -> None:
+        FormularioDialog(roteiro_formulario(self.db), self).exec()
+
+    def _escolher_planilha(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Enviar Planilha Preenchida", "", "Planilha do Excel (*.xlsx)"
+        )
+        if path:
+            self._importar_modelo(path)
+
+    def _importar_modelo(self, path: str | Path) -> None:
+        try:
+            resumo, copia = importar_planilha(self.db, path)
+        except Exception as exc:
+            QMessageBox.critical(
+                self, "Planilha Não Importada", f"Nada foi alterado. Corrija e envie de novo:\n\n{exc}"
+            )
+            return
+        self.importacao_realizada = True
+        QMessageBox.information(
+            self,
+            "Planilha Importada",
+            resumo + (f"\n\nCópia dos dados anteriores:\n{copia}" if copia else ""),
+        )
+        self.accept()
+
     def _update_ai_status(self) -> None:
         chave = self.db.get_config("gemini_api_key", "").strip()
         if chave:
@@ -296,6 +396,13 @@ class ImportAIDialog(QDialog):
             "Todos os Arquivos (*.*)",
         )
         if not paths:
+            return
+        modelos = [p for p in paths if eh_modelo(p)]
+        if modelos:
+            if len(paths) > 1:
+                QMessageBox.warning(self, "CEEP Horário", "Envie a planilha-modelo sozinha, uma de cada vez.")
+            else:
+                self._importar_modelo(modelos[0])
             return
         self._files = [Path(p) for p in paths]
         self.ed_arquivos.setText("; ".join(p.name for p in self._files))
@@ -462,6 +569,8 @@ class ImportAIDialog(QDialog):
                 "Você marcou 'Substituir cadastros atuais'. Todos os professores e turmas existentes serão substituídos.\n\nDeseja continuar?",
             )
             if resp != QMessageBox.StandardButton.Yes:
+                return
+            if not guardar_copia(self, self.db, "antes_de_substituir"):
                 return
 
         resumo = aplicar_extracao_no_banco(self.db, dados_finais, substituir_existentes=substituir)
